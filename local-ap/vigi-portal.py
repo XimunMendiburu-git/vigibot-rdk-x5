@@ -65,6 +65,7 @@ _h264_gop = bytearray()
 _ffmpeg = None
 _video_bytes = 0
 _last_jpeg = b""
+_portal_started = time.time()
 
 
 def sh(args, timeout=20):
@@ -290,55 +291,33 @@ def failsafe_loop():
 
 
 def other_encoder_running():
+    """True when Vigibot already owns CSI.
+
+    Process comm is 15 chars, so ``pgrep -x vigi-encode-pose`` never matches
+    (the name is truncated to vigi-encode-pos). Use cmdline instead.
+    """
     mine = {_encoder.pid} if _encoder and _encoder.poll() is None else set()
-    r = sh(
-        [
-            "bash",
-            "-c",
-            "pgrep -x vigi-encode-x264; pgrep -x vigi-encode-yolo; pgrep -x vigi-encode-pose",
-        ]
-    )
-    for tok in r.stdout.split():
-        if tok.isdigit() and int(tok) not in mine:
+    r = sh(["pgrep", "-a", "vigi-encode"])
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 1)
+        if not parts or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        if pid in mine:
+            continue
+        cmd = parts[1] if len(parts) > 1 else ""
+        if "pgrep" in cmd:
+            continue
+        if "/usr/local/vigiclient/vigi-encode-" in cmd or cmd.startswith(
+            "vigi-encode-"
+        ):
             return True
     return False
 
 
 def start_encoder():
-    global _encoder
-    if _encoder and _encoder.poll() is None:
-        return True
-    if other_encoder_running() or tap_alive():
-        return True
-    if not os.path.isfile(ENCODE):
-        return False
-    env = os.environ.copy()
-    env["VIGI_PORT"] = str(VIDEO_PORT)
-    env.pop("VIGI_TAP_PORT", None)
-    env["LD_LIBRARY_PATH"] = "/usr/hobot/lib:/usr/lib:" + env.get("LD_LIBRARY_PATH", "")
-    _encoder = subprocess.Popen(
-        [ENCODE, "640", "480", "15", "800000"],
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    return True
-
-
-def supervise_loop():
-    """Keep local camera + GPIO alive when vigiclient is down."""
-    while not _stop:
-        try:
-            ensure_gpio_helper()
-            if tap_alive():
-                if _encoder and _encoder.poll() is None:
-                    stop_encoder()
-            elif not other_encoder_running():
-                if not start_encoder():
-                    print("local encoder unavailable", flush=True)
-        except Exception as exc:
-            print("supervise:", exc, flush=True)
-        time.sleep(2)
+    """Hotspot never opens CSI. It only relays Vigibot's TAP on :8050."""
+    return other_encoder_running() or tap_alive()
 
 
 def stop_encoder():
@@ -350,6 +329,26 @@ def stop_encoder():
         except subprocess.TimeoutExpired:
             _encoder.kill()
     _encoder = None
+    # Drop leftover local encoders so Vigibot can take CSI back.
+    for line in sh(["pgrep", "-a", "vigi-encode-x264"]).stdout.splitlines():
+        if "640 480 15 800000" in line:
+            pid = line.split()[0]
+            if pid.isdigit():
+                try:
+                    os.kill(int(pid), signal.SIGTERM)
+                except OSError:
+                    pass
+
+
+def supervise_loop():
+    """Never grab the camera. Kill leftover local previews; wait for TAP."""
+    while not _stop:
+        try:
+            ensure_gpio_helper()
+            stop_encoder()
+        except Exception as exc:
+            print("supervise:", exc, flush=True)
+        time.sleep(2)
 
 
 def video_accept_loop():

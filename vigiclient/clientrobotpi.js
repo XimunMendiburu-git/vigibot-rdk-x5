@@ -561,6 +561,9 @@ USER.SERVERS.forEach(function(server, index) {
      configurationVideo(function() {
       initVideo = true;
       setInit();
+      /* Start the Vigibot encoder at boot so the hotspot can TAP the
+         same H.264 stream. Do not let the portal open CSI. */
+      diffusion();
      });
     }
    }, 200);
