@@ -136,7 +136,7 @@ if command -v g++ >/dev/null && [[ -d "$INC_SP" ]]; then
   g++ -O2 -std=c++17 \
     "${TARGET}/vigi-encode-x264.cpp" \
     -o "${TARGET}/vigi-encode-x264" \
-    -I"$INC_SP" -lx264 -lspcdev -lpthread \
+    -I"$INC_SP" -I"${TARGET}" -lx264 -lspcdev -lpthread \
     && chmod +x "${TARGET}/vigi-encode-x264" \
     && echo "    built vigi-encode-x264"
 
@@ -159,6 +159,13 @@ else
   echo "    WARN: g++ or SP headers missing — deploy prebuilt binaries or run rebuild-*-on-board.sh"
 fi
 
+echo "==> Install local AP portal"
+mkdir -p "${TARGET}/local-ap/static"
+if [[ -d "${REPO_ROOT}/local-ap" ]]; then
+  cp -a "${REPO_ROOT}/local-ap/." "${TARGET}/local-ap/"
+  chmod +x "${TARGET}/local-ap/"*.sh "${TARGET}/local-ap/"*.py 2>/dev/null || true
+fi
+
 echo "==> Install systemd units"
 cp "${REPO_ROOT}/systemd/vigiclient.service" /etc/systemd/system/vigiclient.service
 mkdir -p /etc/systemd/system/vigiclient.service.d
@@ -166,11 +173,31 @@ if [[ -f "${REPO_ROOT}/systemd/vigiclient.service.d/encode.conf" ]]; then
   cp "${REPO_ROOT}/systemd/vigiclient.service.d/encode.conf" \
     /etc/systemd/system/vigiclient.service.d/encode.conf
 fi
+if [[ -f "${REPO_ROOT}/systemd/vigi-ap.service" ]]; then
+  cp "${REPO_ROOT}/systemd/vigi-ap.service" /etc/systemd/system/vigi-ap.service
+  cp "${REPO_ROOT}/systemd/vigi-portal.service" /etc/systemd/system/vigi-portal.service
+  systemctl enable vigi-ap.service vigi-portal.service >/dev/null
+fi
+if [[ -f "${REPO_ROOT}/local-ap/nm-unmanaged.conf" ]]; then
+  mkdir -p /etc/NetworkManager/conf.d
+  cp "${REPO_ROOT}/local-ap/nm-unmanaged.conf" /etc/NetworkManager/conf.d/99-vigi-ap.conf
+  nmcli general reload 2>/dev/null || true
+fi
 systemctl daemon-reload
 
-echo "==> Enable and restart vigiclient"
+echo "==> Start local AP + portal (independent of vigiclient)"
+systemctl start vigi-portal || echo "    WARN: vigi-portal failed to start"
+if [[ -d /sys/class/net/wlan1 ]] || compgen -G "/sys/class/net/wlx*" >/dev/null; then
+  systemctl start vigi-ap || echo "    WARN: vigi-ap failed (check hostapd / driver)"
+else
+  echo "    No USB Wi-Fi interface yet. On the board run:"
+  echo "      sudo ${TARGET}/local-ap/install-rtl8811au.sh"
+  echo "      sudo systemctl start vigi-ap"
+fi
+
+echo "==> Enable and restart vigiclient (optional cloud link)"
 systemctl enable vigiclient
-systemctl restart vigiclient
+systemctl restart vigiclient || echo "    WARN: vigiclient failed — AP/portal stay up"
 sleep 3
 
 if [[ -x "${REPO_ROOT}/scripts/health-check.sh" ]]; then
@@ -181,4 +208,5 @@ echo ""
 echo "Install complete."
 echo "  Edit ${TARGET}/robot.json if using example credentials."
 echo "  Logs: tail -f /var/log/vigiclient.log"
+echo "  Local AP: SSID Robot-X5  password robotx5ap  http://10.42.0.1/"
 echo "  Runbook: ${REPO_ROOT}/docs/known-issues.md"

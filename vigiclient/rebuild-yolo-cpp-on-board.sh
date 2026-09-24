@@ -8,6 +8,7 @@ cp /tmp/vigi-encode-yolo.cpp /usr/local/vigiclient/vigi-encode-yolo.cpp
 cp /tmp/yolov5_post_process.cpp /usr/local/vigiclient/yolov5_post_process.cpp
 cp /tmp/yolov5_post_process.hpp /usr/local/vigiclient/yolov5_post_process.hpp
 cp /tmp/vigi-encode-yolo.sh /usr/local/vigiclient/vigi-encode-yolo.sh
+cp /tmp/vigi_camera.h /usr/local/vigiclient/vigi_camera.h
 chmod +x /usr/local/vigiclient/vigi-encode-yolo.sh
 
 INC=/home/sunrise/x5-hobot-spdev/src/clang

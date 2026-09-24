@@ -11,6 +11,7 @@ chmod +x /usr/local/vigiclient/vigi-encode-pose.sh
 tr -d '\r' < /tmp/vigi-encode-pose.cpp > /usr/local/vigiclient/vigi-encode-pose.cpp
 tr -d '\r' < /tmp/pose_post_process.cpp > /usr/local/vigiclient/pose_post_process.cpp
 tr -d '\r' < /tmp/pose_post_process.hpp > /usr/local/vigiclient/pose_post_process.hpp
+tr -d '\r' < /tmp/vigi_camera.h > /usr/local/vigiclient/vigi_camera.h
 
 INC=/home/sunrise/x5-hobot-spdev/src/clang
 g++ -O2 -std=c++17 \

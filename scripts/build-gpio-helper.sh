@@ -24,6 +24,7 @@ gcc \
   -Wextra \
   -Werror \
   -Wno-error=format-truncation \
+  -Wno-unused-function \
   -pthread \
   -I/usr/local/include \
   -L/usr/local/lib \

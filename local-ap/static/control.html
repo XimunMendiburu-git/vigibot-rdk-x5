@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Vigi · contrôle</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <canvas id="fx"></canvas>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">V</div>
+        <div>
+          <h1>Pilotage</h1>
+          <div class="sub"><a href="/">← état</a></div>
+        </div>
+      </div>
+      <div class="chip"><i class="dot spin" id="vid-dot"></i><span id="vmsg">vidéo</span></div>
+    </header>
+    <main>
+      <div class="stage scanline">
+        <img id="view" src="/stream.mjpg" alt="vidéo robot">
+        <div class="hud">
+          <b class="tl"></b><b class="tr"></b><b class="bl"></b><b class="br"></b>
+          <div class="live">● LIVE</div>
+        </div>
+      </div>
+      <div class="telemetry">
+        <div class="tel"><b id="t-drv">0</b><span>DRIVE</span></div>
+        <div class="tel"><b id="t-trn">0</b><span>TURN</span></div>
+        <div class="tel"><b id="t-pan">0</b><span>PAN</span></div>
+        <div class="tel"><b id="t-tlt">0</b><span>TILT</span></div>
+      </div>
+      <div class="sticks">
+        <div class="stick-wrap">
+          <div class="sub">Conduite</div>
+          <div class="stick" id="drive"><div class="knob"></div></div>
+        </div>
+        <div class="stick-wrap">
+          <div class="sub">Tourelle</div>
+          <div class="stick" id="look"><div class="knob"></div></div>
+        </div>
+      </div>
+      <div class="bar">
+        <button class="btn" id="buzz">Buzzer</button>
+        <button class="btn danger" id="stop">Stop</button>
+      </div>
+    </main>
+  </div>
+  <script src="/theme.js"></script>
+  <script src="/control.js"></script>
+</body>
+</html>

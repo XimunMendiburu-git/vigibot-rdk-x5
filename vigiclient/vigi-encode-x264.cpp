@@ -29,14 +29,17 @@ extern "C" {
 #include "sp_vio.h"
 }
 
+#include "vigi_camera.h"
+#include "vigi_tap.h"
+
 static std::atomic<bool> g_run{true};
 static void on_sig(int) { g_run = false; }
 
 struct StreamParams {
   int W = 640;
   int H = 480;
-  int fps = 8;
-  int br = 100000;
+  int fps = 30;
+  int br = 1500000;
   int port = 8043;
   bool stdin_mode = false;
 };
@@ -58,26 +61,21 @@ static StreamParams parse_params(int argc, char **argv) {
   p.W = std::atoi(argv[base]);
   p.H = std::atoi(argv[base + 1]);
   p.fps = std::atoi(argv[base + 2]);
-  p.br = argc > base + 3 ? std::atoi(argv[base + 3]) : 100000;
+  p.br = argc > base + 3 ? std::atoi(argv[base + 3]) : 1500000;
 
-  if (p.W <= 0)
+  /* 1280x720 VPS open fails on SC230AI — stay at 640x480. */
+  if (p.W <= 0 || p.W > 640)
     p.W = 640;
-  if (p.H <= 0)
-    p.H = 480;
-  if (p.W < 640)
-    p.W = 640;
-  if (p.H < 480)
+  if (p.H <= 0 || p.H > 480)
     p.H = 480;
   p.W &= ~1;
   p.H &= ~1;
-  if (p.fps < 5)
-    p.fps = 8;
-  if (p.fps > 8)
-    p.fps = 8;
-  if (p.br < 70000)
-    p.br = 70000;
-  if (p.br > 100000)
-    p.br = 100000;
+  if (p.fps <= 0 || p.fps > 30)
+    p.fps = 30;
+  if (p.br <= 0)
+    p.br = 1500000;
+  if (p.br > 3000000)
+    p.br = 3000000;
 
   p.port = std::getenv("VIGI_PORT") ? std::atoi(std::getenv("VIGI_PORT")) : 8043;
   return p;
@@ -114,7 +112,7 @@ static int connect_8043(int port) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     /* Small buffer so backpressure shows up instead of hiding old frames. */
-    int snd = 16 * 1024;
+    int snd = 256 * 1024;
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &snd, sizeof(snd));
     if (connect(fd, reinterpret_cast<sockaddr *>(&a), sizeof(a)) == 0) {
       int flags = fcntl(fd, F_GETFL, 0);
@@ -192,12 +190,11 @@ struct X264Enc {
     param.b_annexb = 1;
     param.i_bframe = 0;
     param.b_cabac = 0;
-    /* CRF + tight VBV: better looking frames than ABR at the same cap. */
-    param.rc.i_rc_method = X264_RC_CRF;
-    param.rc.f_rf_constant = 28;
-    param.rc.i_vbv_max_bitrate = bitrate_bps / 1000;
-    param.rc.i_vbv_buffer_size = std::max(bitrate_bps / 8000, 20);
-    param.rc.i_qp_min = 18;
+    param.rc.i_rc_method = X264_RC_ABR;
+    param.rc.i_bitrate = std::max(bitrate_bps / 1000, 100);
+    param.rc.i_vbv_max_bitrate = param.rc.i_bitrate;
+    param.rc.i_vbv_buffer_size = std::max(param.rc.i_bitrate / 2, 50);
+    param.rc.i_qp_min = 10;
     param.rc.i_qp_max = 40;
     param.i_threads = 1;
     param.b_sliced_threads = 0;
@@ -210,7 +207,7 @@ struct X264Enc {
 
     if (x264_param_apply_profile(&param, "baseline") < 0)
       return false;
-    /* Force level 3.1 (common for 640x480 browser streams). */
+    /* Level 3.1 covers 1280x720@30 for the Vigibot browser decoder. */
     param.i_level_idc = 31;
 
     h = x264_encoder_open(&param);
@@ -255,6 +252,7 @@ struct X264Enc {
           return -2;
         return -1;
       }
+      vigi_tap_nal(nals[i]);
     }
     return frame_size;
   }
@@ -262,6 +260,7 @@ struct X264Enc {
 
 int main(int argc, char **argv) {
   StreamParams sp = parse_params(argc, argv);
+  vigi_tap_init();
 
   signal(SIGINT, on_sig);
   signal(SIGTERM, on_sig);
@@ -285,39 +284,14 @@ int main(int argc, char **argv) {
   uint64_t n = 0;
   int sock = -1;
   bool need_key = true;
-  int cam_tick = 0;
   auto t_log = std::chrono::steady_clock::now();
   uint64_t n_log = 0;
 
   void *cam = nullptr;
   if (!sp.stdin_mode) {
-    cam = sp_init_vio_module();
-    if (!cam) {
-      std::fprintf(stderr, "sp_init_vio_module failed\n");
+    cam = vigi_open_sp_camera(sp.W, sp.H);
+    if (!cam)
       return 1;
-    }
-
-    sp_sensors_parameters sens{};
-    sens.fps = 15;
-    sens.raw_width = -1;
-    sens.raw_height = -1;
-    int32_t widths[1] = {sp.W};
-    int32_t heights[1] = {sp.H};
-    bool cam_ok = false;
-    for (int attempt = 1; attempt <= 12; ++attempt) {
-      if (sp_open_camera_v2(cam, 0, -1, 1, &sens, widths, heights) == 0) {
-        cam_ok = true;
-        break;
-      }
-      std::fprintf(stderr, "sp_open_camera_v2 failed (try %d/12)\n", attempt);
-      std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-    if (!cam_ok) {
-      std::fprintf(stderr, "sp_open_camera_v2 failed permanently\n");
-      sp_release_vio_module(cam);
-      return 1;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(800));
   }
 
   while (g_run) {
@@ -339,8 +313,6 @@ int main(int argc, char **argv) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
         continue;
       }
-      if ((++cam_tick & 1) && !need_key)
-        continue;
     }
 
     int got = enc.encode_nv12(reinterpret_cast<uint8_t *>(frame.data()), pts++,
@@ -373,10 +345,8 @@ int main(int argc, char **argv) {
   }
 
   enc.close();
-  if (cam) {
-    sp_vio_close(cam);
-    sp_release_vio_module(cam);
-  }
+  if (cam)
+    vigi_cam_release(&cam);
   if (sock >= 0)
     close(sock);
   return 0;

@@ -1,0 +1,22 @@
+[Unit]
+Description=Local Wi-Fi access point (USB dongle)
+Documentation=file:///usr/local/vigiclient/local-ap
+DefaultDependencies=yes
+After=local-fs.target systemd-udevd.service
+# Never wait for internet, wlan0, or vigiclient.
+Before=vigiclient.service
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+TimeoutStopSec=8
+Environment=AP_SSID=Robot-X5
+Environment=AP_PASS=robotx5ap
+Environment=AP_ADDR=10.42.0.1
+ExecStart=/usr/local/vigiclient/local-ap/run-ap.sh
+ExecStop=/usr/local/vigiclient/local-ap/stop-ap.sh
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@ Scripts deployed to `/usr/local/vigiclient/` by `install/install.sh`.
 | File | Purpose |
 |------|---------|
 | `vigi-encode-x264.cpp` / binary / `vigi-encode-rdk.sh` | Video source 0 (raw camera, libx264) |
+| `vigi_camera.h` | MIPI open helper (SC230AI stereo + IMX219 fallback) |
 | `vigi-encode-yolo.cpp` / binary / `.sh` | Video source 1 (YOLO BPU overlay) |
 | `yolov5_post_process.{hpp,cpp}` | YOLO ParseTensor + NMS |
 | `vigi-encode-pose.cpp` / binary / `.sh` | Video source 2 (body keypoints) |

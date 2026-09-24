@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>Vigi · état</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <canvas id="fx"></canvas>
+  <div class="wrap">
+    <header class="top">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">V</div>
+        <div>
+          <h1>Vigi local</h1>
+          <div class="sub" id="clock">—</div>
+        </div>
+      </div>
+      <div class="chip"><i class="dot spin" id="link-dot"></i><span id="link-lab">lien</span></div>
+    </header>
+    <main>
+      <a class="btn wide" href="/control">▶  Contrôle + vidéo</a>
+      <section class="hero">
+        <article class="card" style="margin:0">
+          <div class="gauges">
+            <div class="gauge"><canvas id="g-cpu" width="160" height="160"></canvas><div class="g-lab">CPU</div><div class="g-val" id="cpu-val">—</div></div>
+            <div class="gauge"><canvas id="g-temp" width="160" height="160"></canvas><div class="g-lab">Temp</div><div class="g-val" id="temp-val">—</div></div>
+            <div class="gauge"><canvas id="g-sig" width="160" height="160"></canvas><div class="g-lab">Signal</div><div class="g-val" id="sig-val">—</div></div>
+          </div>
+        </article>
+        <article class="card" style="margin:0">
+          <div class="rows" id="facts">Chargement…</div>
+        </article>
+      </section>
+      <section class="card">
+        <h2>Wi‑Fi du robot</h2>
+        <p class="sub">Change uniquement wlan0. Le hotspot USB reste allumé.</p>
+        <button class="btn ghost wide" id="scan">Scanner les réseaux</button>
+        <div id="nets"></div>
+        <label>SSID</label>
+        <input id="ssid" autocomplete="off" placeholder="Nom du réseau">
+        <label>Mot de passe</label>
+        <input id="pass" type="password" placeholder="••••••••">
+        <button class="btn wide" id="connect">Connecter</button>
+        <p id="wifi-msg" class="sub"></p>
+      </section>
+    </main>
+  </div>
+  <script src="/theme.js"></script>
+  <script src="/portal.js"></script>
+</body>
+</html>

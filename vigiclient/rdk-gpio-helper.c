@@ -12,8 +12,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -83,6 +86,11 @@ typedef struct {
 } servo_event_t;
 
 static volatile sig_atomic_t stopping = 0;
+static const char *gpio_sock_path = "/run/vigi-gpio.sock";
+static int gpio_sock_lfd = -1;
+static pthread_t gpio_sock_thread;
+static bool gpio_sock_thread_running = false;
+static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
 static soft_channel_t soft_channels[MAX_SOFT_CHANNELS];
 static int soft_count = 0;
 static bool hardware_pwm_enabled = false;
@@ -968,9 +976,171 @@ static int set_servo(int bcm, int pulse_us)
     return 0;
 }
 
+static void handle_command(const char *line, FILE *reply)
+{
+    char command[16];
+    char arg[16];
+    int bcm = 0;
+    int value = 0;
+    int rc = -1;
+    int n;
+
+    pthread_mutex_lock(&cmd_lock);
+
+    if (sscanf(line, "%15s", command) != 1) {
+        if (reply)
+            fprintf(reply, "err invalid\n");
+        pthread_mutex_unlock(&cmd_lock);
+        return;
+    }
+    if (strcmp(command, "ping") == 0) {
+        if (reply)
+            fprintf(reply, "ok\n");
+        pthread_mutex_unlock(&cmd_lock);
+        return;
+    }
+
+    if (strcmp(command, "read") == 0) {
+        if (sscanf(line, "%15s %d", command, &bcm) != 2) {
+            if (reply)
+                fprintf(reply, "err invalid\n");
+            pthread_mutex_unlock(&cmd_lock);
+            return;
+        }
+        rc = do_read(bcm);
+        if (reply) {
+            if (rc < 0)
+                fprintf(reply, "err read bcm=%d errno=%d\n", bcm, errno);
+            else
+                fprintf(reply, "val %d\n", rc);
+        }
+        pthread_mutex_unlock(&cmd_lock);
+        return;
+    }
+
+    if (strcmp(command, "mode") == 0) {
+        if (sscanf(line, "%15s %d %15s", command, &bcm, arg) != 3) {
+            if (reply)
+                fprintf(reply, "err invalid\n");
+            pthread_mutex_unlock(&cmd_lock);
+            return;
+        }
+        value = (strcmp(arg, "in") == 0 || strcmp(arg, "1") == 0 ||
+                 strcmp(arg, "input") == 0)
+                    ? 1
+                    : 0;
+        rc = set_mode(bcm, value);
+        if (reply) {
+            if (rc == 0)
+                fprintf(reply, "ok\n");
+            else
+                fprintf(reply, "err mode bcm=%d errno=%d\n", bcm, errno);
+        }
+        pthread_mutex_unlock(&cmd_lock);
+        return;
+    }
+
+    n = sscanf(line, "%15s %d %d", command, &bcm, &value);
+    if (n != 3) {
+        if (reply)
+            fprintf(reply, "err invalid\n");
+        pthread_mutex_unlock(&cmd_lock);
+        return;
+    }
+
+    if (strcmp(command, "out") == 0) {
+        rc = set_out(bcm, value);
+    } else if (strcmp(command, "pwm") == 0) {
+        rc = set_pwm(bcm, value);
+    } else if (strcmp(command, "servo") == 0) {
+        rc = set_servo(bcm, value);
+    } else if (strcmp(command, "freq") == 0) {
+        rc = set_freq(bcm, value);
+    } else {
+        if (reply)
+            fprintf(reply, "err unknown %s\n", command);
+        pthread_mutex_unlock(&cmd_lock);
+        return;
+    }
+
+    if (reply) {
+        if (rc == 0)
+            fprintf(reply, "ok\n");
+        else
+            fprintf(reply, "err %s bcm=%d errno=%d\n", command, bcm, errno);
+    }
+    pthread_mutex_unlock(&cmd_lock);
+}
+
+static void *gpio_sock_loop(void *arg)
+{
+    (void)arg;
+    while (!stopping) {
+        struct pollfd pfd = { .fd = gpio_sock_lfd, .events = POLLIN };
+        if (gpio_sock_lfd < 0)
+            break;
+        if (poll(&pfd, 1, 250) <= 0)
+            continue;
+        int cfd = accept(gpio_sock_lfd, NULL, NULL);
+        if (cfd < 0)
+            continue;
+        FILE *f = fdopen(cfd, "r+");
+        if (!f) {
+            close(cfd);
+            continue;
+        }
+        char line[256];
+        while (!stopping && fgets(line, sizeof(line), f))
+            handle_command(line, NULL);
+        fclose(f);
+    }
+    return NULL;
+}
+
+static int start_gpio_sock(void)
+{
+    struct sockaddr_un addr;
+    unlink(gpio_sock_path);
+    gpio_sock_lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (gpio_sock_lfd < 0)
+        return -1;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, gpio_sock_path, sizeof(addr.sun_path) - 1);
+    if (bind(gpio_sock_lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(gpio_sock_lfd);
+        gpio_sock_lfd = -1;
+        return -1;
+    }
+    chmod(gpio_sock_path, 0666);
+    if (listen(gpio_sock_lfd, 4) < 0) {
+        close(gpio_sock_lfd);
+        gpio_sock_lfd = -1;
+        return -1;
+    }
+    if (pthread_create(&gpio_sock_thread, NULL, gpio_sock_loop, NULL) != 0) {
+        close(gpio_sock_lfd);
+        gpio_sock_lfd = -1;
+        return -1;
+    }
+    gpio_sock_thread_running = true;
+    fprintf(stderr, "rdk-gpio-helper local socket %s\n", gpio_sock_path);
+    return 0;
+}
+
 static void cleanup(void)
 {
     stopping = 1;
+    if (gpio_sock_lfd >= 0) {
+        shutdown(gpio_sock_lfd, SHUT_RDWR);
+        close(gpio_sock_lfd);
+        gpio_sock_lfd = -1;
+    }
+    unlink(gpio_sock_path);
+    if (gpio_sock_thread_running) {
+        pthread_join(gpio_sock_thread, NULL);
+        gpio_sock_thread_running = false;
+    }
     if (servo_thread_running) {
         pthread_join(servo_thread, NULL);
     }
@@ -1078,82 +1248,11 @@ int main(void)
            servo_hold_break_us, servo_hold_frames,
            SERVO_BUSY_NS / 1000L, servo_idle_detach_ms);
 
-    while (!stopping && fgets(line, sizeof(line), stdin)) {
-        char command[16];
-        char arg[16];
-        int bcm = 0;
-        int value = 0;
-        int rc = -1;
-        int n;
+    if (start_gpio_sock() != 0)
+        fprintf(stderr, "rdk-gpio-helper: local socket unavailable\n");
 
-        if (sscanf(line, "%15s", command) != 1) {
-            printf("err invalid\n");
-            continue;
-        }
-        if (strcmp(command, "ping") == 0) {
-            printf("ok\n");
-            continue;
-        }
-
-        /* read <bcm> */
-        if (strcmp(command, "read") == 0) {
-            if (sscanf(line, "%15s %d", command, &bcm) != 2) {
-                printf("err invalid\n");
-                continue;
-            }
-            rc = do_read(bcm);
-            if (rc < 0) {
-                printf("err read bcm=%d errno=%d\n", bcm, errno);
-            } else {
-                printf("val %d\n", rc);
-            }
-            continue;
-        }
-
-        /* mode <bcm> in|out|0|1 */
-        if (strcmp(command, "mode") == 0) {
-            if (sscanf(line, "%15s %d %15s", command, &bcm, arg) != 3) {
-                printf("err invalid\n");
-                continue;
-            }
-            value = (strcmp(arg, "in") == 0 || strcmp(arg, "1") == 0 ||
-                     strcmp(arg, "input") == 0)
-                        ? 1
-                        : 0;
-            rc = set_mode(bcm, value);
-            if (rc == 0) {
-                printf("ok\n");
-            } else {
-                printf("err mode bcm=%d errno=%d\n", bcm, errno);
-            }
-            continue;
-        }
-
-        n = sscanf(line, "%15s %d %d", command, &bcm, &value);
-        if (n != 3) {
-            printf("err invalid\n");
-            continue;
-        }
-
-        if (strcmp(command, "out") == 0) {
-            rc = set_out(bcm, value);
-        } else if (strcmp(command, "pwm") == 0) {
-            rc = set_pwm(bcm, value);
-        } else if (strcmp(command, "servo") == 0) {
-            rc = set_servo(bcm, value);
-        } else if (strcmp(command, "freq") == 0) {
-            rc = set_freq(bcm, value);
-        } else {
-            printf("err unknown %s\n", command);
-            continue;
-        }
-
-        if (rc == 0) {
-            printf("ok\n");
-        } else {
-            printf("err %s bcm=%d errno=%d\n", command, bcm, errno);
-        }
-    }
+    while (!stopping && fgets(line, sizeof(line), stdin))
+        handle_command(line, stdout);
 
     cleanup();
     return 0;

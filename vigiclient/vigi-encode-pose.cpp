@@ -33,6 +33,8 @@ extern "C" {
 #include <dnn/hb_sys.h>
 
 #include "pose_post_process.hpp"
+#include "vigi_camera.h"
+#include "vigi_tap.h"
 
 static std::atomic<bool> g_run{true};
 static void on_sig(int) { g_run = false; }
@@ -223,10 +225,10 @@ struct X264Enc {
     param.b_annexb = 1;
     param.i_bframe = 0;
     param.b_cabac = 0;
-    param.rc.i_rc_method = X264_RC_CRF;
-    param.rc.f_rf_constant = 28;
-    param.rc.i_vbv_max_bitrate = bitrate_bps / 1000;
-    param.rc.i_vbv_buffer_size = std::max(bitrate_bps / 8000, 20);
+    param.rc.i_rc_method = X264_RC_ABR;
+    param.rc.i_bitrate = std::max(bitrate_bps / 1000, 100);
+    param.rc.i_vbv_max_bitrate = param.rc.i_bitrate;
+    param.rc.i_vbv_buffer_size = std::max(param.rc.i_bitrate / 2, 50);
     param.rc.i_qp_min = 18;
     param.rc.i_qp_max = 40;
     param.i_threads = 1;
@@ -277,6 +279,7 @@ struct X264Enc {
           return -2;
         return -1;
       }
+      vigi_tap_nal(nals[i]);
     }
     return frame_size;
   }
@@ -372,27 +375,28 @@ int main(int argc, char **argv) {
   int W = std::atoi(argv[1]);
   int H = std::atoi(argv[2]);
   int fps = std::atoi(argv[3]);
-  int br = argc > 4 ? std::atoi(argv[4]) : 100000;
-  if (W < 640)
+  int br = argc > 4 ? std::atoi(argv[4]) : 1500000;
+  if (W <= 0 || W > 640)
     W = 640;
-  if (H < 480)
+  if (H <= 0 || H > 480)
     H = 480;
   W &= ~1;
   H &= ~1;
-  if (fps < 5)
-    fps = 8;
-  if (fps > 8)
-    fps = 8;
-  if (br < 70000)
-    br = 70000;
-  if (br > 100000)
-    br = 100000;
+  if (fps <= 0)
+    fps = 15;
+  if (fps > 15)
+    fps = 15;
+  if (br <= 0)
+    br = 1500000;
+  if (br > 3000000)
+    br = 3000000;
 
   const char *model_path =
       std::getenv("VIGI_POSE_MODEL") ? std::getenv("VIGI_POSE_MODEL")
                                     : kDefaultModel;
   const int port =
       std::getenv("VIGI_PORT") ? std::atoi(std::getenv("VIGI_PORT")) : 8043;
+  vigi_tap_init();
 
   signal(SIGINT, on_sig);
   signal(SIGTERM, on_sig);
@@ -401,34 +405,9 @@ int main(int argc, char **argv) {
                "vigi-encode-pose: SP+BPU+x264 %dx%d@%d br=%d model=%s -> :%d\n",
                W, H, fps, br, model_path, port);
 
-  void *cam = sp_init_vio_module();
-  if (!cam) {
-    std::fprintf(stderr, "sp_init_vio_module failed\n");
+  void *cam = vigi_open_sp_camera(W, H);
+  if (!cam)
     return 1;
-  }
-
-  sp_sensors_parameters sens{};
-  sens.fps = 15;
-  sens.raw_width = -1;
-  sens.raw_height = -1;
-  int32_t widths[1] = {W};
-  int32_t heights[1] = {H};
-  bool cam_ok = false;
-  for (int attempt = 1; attempt <= 12; ++attempt) {
-    if (sp_open_camera_v2(cam, 0, -1, 1, &sens, widths, heights) == 0) {
-      cam_ok = true;
-      break;
-    }
-    std::fprintf(stderr, "sp_open_camera_v2 failed (try %d/12)\n", attempt);
-    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-  }
-  if (!cam_ok) {
-    std::fprintf(stderr, "camera open failed permanently\n");
-    sp_release_vio_module(cam);
-    return 1;
-  }
-  std::this_thread::sleep_for(std::chrono::milliseconds(800));
-  std::fprintf(stderr, "camera ready\n");
 
   X264Enc enc;
   if (!enc.open(W, H, fps, br)) {
@@ -460,7 +439,6 @@ int main(int argc, char **argv) {
   uint64_t sent = 0;
   int sock = -1;
   bool need_key = true;
-  int cam_tick = 0;
   auto t_log = std::chrono::steady_clock::now();
   uint64_t n_log = 0;
 
@@ -479,9 +457,6 @@ int main(int argc, char **argv) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
       continue;
     }
-
-    if ((++cam_tick & 1) && !need_key && sent >= kPassthrough)
-      continue;
 
     const uint8_t *encode_ptr =
         reinterpret_cast<const uint8_t *>(frame.data());
