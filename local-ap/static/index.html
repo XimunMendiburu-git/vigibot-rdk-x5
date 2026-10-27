@@ -2,13 +2,17 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#071428">
+  <link rel="manifest" href="/manifest.webmanifest">
   <title>Vigi · état</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
   <canvas id="fx"></canvas>
-  <div class="wrap">
+  <div class="wrap portal-wrap">
     <header class="top">
       <div class="brand">
         <div class="logo" aria-hidden="true">V</div>
@@ -19,9 +23,17 @@
       </div>
       <div class="chip"><i class="dot spin" id="link-dot"></i><span id="link-lab">lien</span></div>
     </header>
-    <main>
-      <a class="btn wide" href="/control">▶  Contrôle + vidéo</a>
-      <section class="hero">
+    <main class="portal-main">
+      <div class="cta-row">
+        <button type="button" class="btn wide immerse" id="btn-open-browser">▶  Ouvrir le pilotage</button>
+      </div>
+      <p class="sub immerse-hint" id="browser-hint">
+        Ouvre directement le pilotage dans Chrome (sinon le navigateur par défaut).
+        PC : WASD + flèches · paysage = immersif · portrait = vidéo + commandes.
+      </p>
+      <p class="sub" id="browser-msg"></p>
+
+      <section class="portal-grid">
         <article class="card" style="margin:0">
           <div class="gauges">
             <div class="gauge"><canvas id="g-cpu" width="160" height="160"></canvas><div class="g-lab">CPU</div><div class="g-val" id="cpu-val">—</div></div>
@@ -33,6 +45,37 @@
           <div class="rows" id="facts">Chargement…</div>
         </article>
       </section>
+
+      <section class="card">
+        <h2>Identité robot &amp; hotspot</h2>
+        <p class="sub">Nom / mot de passe Vigibot et SSID / mot de passe du point d’accès local.</p>
+
+        <label class="check">
+          <input type="checkbox" id="sync-id" checked>
+          <span>Même identité : nom robot = SSID AP, mot de passe robot = mot de passe AP</span>
+        </label>
+
+        <div class="id-grid">
+          <div>
+            <h3 class="mini">Hotspot (AP)</h3>
+            <label>Nom du hotspot (SSID)</label>
+            <input id="ap-ssid" autocomplete="off" maxlength="32" placeholder="Robot-X5">
+            <label>Mot de passe du hotspot</label>
+            <input id="ap-pass" type="password" minlength="8" maxlength="63" placeholder="8 caractères min.">
+          </div>
+          <div id="robot-fields">
+            <h3 class="mini">Robot (Vigibot)</h3>
+            <label>Nom du robot</label>
+            <input id="robot-name" autocomplete="off" maxlength="64" placeholder="Nom Vigibot">
+            <label>Mot de passe du robot</label>
+            <input id="robot-pass" type="password" maxlength="64" placeholder="Mot de passe Vigibot">
+          </div>
+        </div>
+
+        <button class="btn wide" id="save-id">Enregistrer l’identité</button>
+        <p id="id-msg" class="sub"></p>
+      </section>
+
       <section class="card">
         <h2>Wi‑Fi du robot</h2>
         <p class="sub">Change uniquement wlan0. Le hotspot USB reste allumé.</p>

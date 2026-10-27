@@ -14,6 +14,7 @@ TimeoutStopSec=8
 Environment=AP_SSID=Robot-X5
 Environment=AP_PASS=robotx5ap
 Environment=AP_ADDR=10.42.0.1
+EnvironmentFile=-/usr/local/vigiclient/local-ap/ap.env
 ExecStart=/usr/local/vigiclient/local-ap/run-ap.sh
 ExecStop=/usr/local/vigiclient/local-ap/stop-ap.sh
 KillMode=mixed

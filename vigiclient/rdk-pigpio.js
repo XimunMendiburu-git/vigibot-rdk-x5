@@ -27,7 +27,23 @@ helper.stdout.on("data", (chunk) => {
 helper.on("exit", (code) =>
   console.error("rdk-gpio-helper exited", helperCommand, code));
 
+const LOCAL_DRIVE_LOCK = process.env.VIGI_LOCAL_DRIVE_LOCK || "/run/vigi-local-drive";
+const LOCAL_DRIVE_MS = parseInt(process.env.VIGI_LOCAL_DRIVE_MS || "1000", 10);
+
+function localDriveActive() {
+  try {
+    return Date.now() - fs.statSync(LOCAL_DRIVE_LOCK).mtimeMs < LOCAL_DRIVE_MS;
+  } catch (_) {
+    return false;
+  }
+}
+
 function send(cmd, cb) {
+  // Local AP portal owns actuators while /run/vigi-local-drive is fresh.
+  if (localDriveActive() && /^(pwm |out |servo )/.test(cmd)) {
+    if (cb) cb(null, "ok local");
+    return;
+  }
   queue.push(cb || (() => {}));
   try {
     helper.stdin.write(cmd + "\n");

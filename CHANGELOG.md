@@ -8,6 +8,7 @@ All notable changes to this project are documented here.
 
 - Third video source with TROS mono2d body keypoint tracking (`vigi-encode-pose`)
 - Pose source documentation (`docs/pose-source.md`)
+- Fourth video source with stereo disparity overlay (`vigi-encode-stereo`)
 
 ### Changed
 

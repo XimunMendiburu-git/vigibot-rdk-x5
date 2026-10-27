@@ -9,6 +9,7 @@ Scripts deployed to `/usr/local/vigiclient/` by `install/install.sh`.
 | `vigi-encode-yolo.cpp` / binary / `.sh` | Video source 1 (YOLO BPU overlay) |
 | `yolov5_post_process.{hpp,cpp}` | YOLO ParseTensor + NMS |
 | `vigi-encode-pose.cpp` / binary / `.sh` | Video source 2 (body keypoints) |
+| `vigi-encode-stereo.cpp` / binary / `.sh` | Video source 3 (stereo disparity) |
 | `pose_post_process.{hpp,cpp}` | Body box + keypoint parsers |
 | `rebuild-*-on-board.sh` | On-board `g++` rebuild helpers |
 | `rdk-pigpio.js` | pigpio-like API → native helper, with Python fallback |

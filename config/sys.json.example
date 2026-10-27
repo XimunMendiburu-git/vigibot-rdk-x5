@@ -17,21 +17,32 @@
    "WIDTH ",
    "HEIGHT ",
    "FPS ",
-   "BITRATE"
+   "BITRATE ",
+   "ROTATE"
   ],
   [
    "/usr/local/vigiclient/vigi-encode-yolo.sh ",
    "WIDTH ",
    "HEIGHT ",
    "FPS ",
-   "BITRATE"
+   "BITRATE ",
+   "ROTATE"
   ],
   [
    "/usr/local/vigiclient/vigi-encode-pose.sh ",
    "WIDTH ",
    "HEIGHT ",
    "FPS ",
-   "BITRATE"
+   "BITRATE ",
+   "ROTATE"
+  ],
+  [
+   "/usr/local/vigiclient/vigi-encode-stereo.sh ",
+   "WIDTH ",
+   "HEIGHT ",
+   "FPS ",
+   "BITRATE ",
+   "ROTATE"
   ]
  ],
  "CMDDIFFAUDIO": [

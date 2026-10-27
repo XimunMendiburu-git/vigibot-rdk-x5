@@ -26,6 +26,11 @@ while true; do
     sleep 3
     continue
   fi
+  if pgrep -af 'vigi-encode-stereo|vigi-stereo-bridge|stereonet_model|mipi_cam' >/dev/null; then
+    echo "another video owner has CSI — pose standby" >&2
+    sleep 5
+    continue
+  fi
   "$BIN" "$@" &
   pid=$!
   wait "${pid}"

@@ -22,6 +22,7 @@ Two entries in `CMDDIFFUSION`:
 | 0 | `vigi-encode-rdk.sh` | Raw camera (`SOURCE: 0`) |
 | 1 | `vigi-encode-yolo.sh` | Camera + YOLO (`SOURCE: 1`) |
 | 2 | `vigi-encode-pose.sh` | Camera + body keypoints (`SOURCE: 2`) |
+| 3 | `vigi-encode-stereo.sh` | Stereo disparity (`SOURCE: 3`) |
 
 **Important**: `"SOURCE": 1` corresponds to the **second `CMDDIFFUSION` entry** (index 1). `"SOURCE": 2` is the body-keypoint source documented in [pose-source.md](./pose-source.md).
 

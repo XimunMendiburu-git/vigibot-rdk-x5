@@ -18,5 +18,11 @@ done
 if pgrep -a vigi-encode | grep -q '/usr/local/vigiclient/vigi-encode-'; then
   exit 0
 fi
+if pgrep -af 'vigi-stereo-bridge|stereonet_model|mipi_cam_dual' >/dev/null; then
+  exit 0
+fi
 
-exec /usr/local/vigiclient/vigi-encode-pose.sh 640 480 15 1500000
+# ROTATE comes from Vigibot CAMERAS[].ROTATE once the cloud config arrives.
+# Until then, honor VIGI_ROTATE (default 180 — common upside-down mount).
+ROTATE="${VIGI_ROTATE:-180}"
+exec /usr/local/vigiclient/vigi-encode-pose.sh 640 480 15 1500000 "$ROTATE"

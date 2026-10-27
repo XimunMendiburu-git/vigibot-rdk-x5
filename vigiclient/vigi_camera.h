@@ -124,3 +124,23 @@ static void *vigi_open_sp_camera(int out_w, int out_h) {
   std::fprintf(stderr, "sp_open_camera_v2 failed permanently\n");
   return nullptr;
 }
+
+/* Open a specific MIPI host (right eye of the SC230AI pair is often host 2). */
+static void *vigi_open_sp_camera_on_host(int out_w, int out_h, int host) {
+  const VigiCamOpen tries[] = {
+      {0, host, 1920, 1080, 30},
+      {0, host, 1920, 1080, 15},
+      {0, host, -1, -1, 15},
+      {0, host, 640, 480, 15},
+  };
+  void *cam = nullptr;
+  for (const auto &try_cfg : tries) {
+    for (int attempt = 1; attempt <= 2; ++attempt) {
+      if (vigi_cam_try_open(&cam, try_cfg, out_w, out_h))
+        return cam;
+      std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
+  }
+  vigi_cam_drop(&cam);
+  return nullptr;
+}

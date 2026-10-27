@@ -96,24 +96,38 @@ import json
 from pathlib import Path
 path = Path("/usr/local/vigiclient/sys.json")
 data = json.loads(path.read_text())
-wanted = [
-    "/usr/local/vigiclient/vigi-encode-pose.sh ",
-    "WIDTH ",
-    "HEIGHT ",
-    "FPS ",
-    "BITRATE",
+def with_rotate(script):
+    return [
+        script,
+        "WIDTH ",
+        "HEIGHT ",
+        "FPS ",
+        "BITRATE ",
+        "ROTATE",
+    ]
+
+# Keep all CMDDIFFUSION entries forwarding Vigibot CAMERAS[].ROTATE
+# (v4l2-ctl is /usr/bin/true on RDK — software rotate in the encoders).
+wanted_all = [
+    with_rotate("/usr/local/vigiclient/vigi-encode-rdk.sh "),
+    with_rotate("/usr/local/vigiclient/vigi-encode-yolo.sh "),
+    with_rotate("/usr/local/vigiclient/vigi-encode-pose.sh "),
+    with_rotate("/usr/local/vigiclient/vigi-encode-stereo.sh "),
 ]
 cmds = data.setdefault("CMDDIFFUSION", [])
-if len(cmds) < 3:
-    cmds.append(wanted)
+changed = False
+while len(cmds) < len(wanted_all):
+    cmds.append(wanted_all[len(cmds)])
+    changed = True
+for i, wanted in enumerate(wanted_all):
+    if cmds[i] != wanted:
+        cmds[i] = wanted
+        changed = True
+if changed:
     path.write_text(json.dumps(data, indent=1) + "\n")
-    print("    appended pose CMDDIFFUSION entry")
-elif cmds[2] != wanted:
-    cmds[2] = wanted
-    path.write_text(json.dumps(data, indent=1) + "\n")
-    print("    updated pose CMDDIFFUSION entry")
+    print("    updated CMDDIFFUSION entries (+ROTATE)")
 else:
-    print("    pose CMDDIFFUSION entry already present")
+    print("    CMDDIFFUSION entries already include ROTATE")
 PY
 fi
 
@@ -155,6 +169,31 @@ if command -v g++ >/dev/null && [[ -d "$INC_SP" ]]; then
     -I"$INC_SP" -I"${TARGET}" -lx264 -lspcdev -ldnn -lopencv_world -lpthread \
     && chmod +x "${TARGET}/vigi-encode-pose" \
     && echo "    built vigi-encode-pose"
+
+  if [[ -f /opt/ros/humble/setup.bash ]]; then
+    # shellcheck disable=SC1091
+    source /opt/ros/humble/setup.bash
+  fi
+  if [[ -f /opt/tros/humble/setup.bash ]]; then
+    # shellcheck disable=SC1091
+    source /opt/tros/humble/setup.bash
+  fi
+  export CMAKE_PREFIX_PATH="/opt/ros/humble:/opt/tros/humble${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+  if [[ -f /opt/ros/humble/share/rclcpp/cmake/rclcppConfig.cmake ]]; then
+    mkdir -p /tmp/vigi-stereo-src
+    cp "${TARGET}/vigi-encode-stereo.cpp" "${TARGET}/vigi_tap.h" /tmp/vigi-stereo-src/
+    if [[ -f "${REPO_ROOT}/vigiclient/CMakeLists-stereo.txt" ]]; then
+      cp "${REPO_ROOT}/vigiclient/CMakeLists-stereo.txt" /tmp/vigi-stereo-src/CMakeLists.txt
+    fi
+    rm -rf /tmp/vigi-stereo-build
+    cmake -S /tmp/vigi-stereo-src -B /tmp/vigi-stereo-build -DCMAKE_BUILD_TYPE=Release \
+      && cmake --build /tmp/vigi-stereo-build -j2 \
+      && cp /tmp/vigi-stereo-build/vigi-encode-stereo "${TARGET}/vigi-encode-stereo" \
+      && chmod +x "${TARGET}/vigi-encode-stereo" \
+      && echo "    built vigi-encode-stereo"
+  else
+    echo "    WARN: rclcpp cmake missing — skip vigi-encode-stereo"
+  fi
 else
   echo "    WARN: g++ or SP headers missing — deploy prebuilt binaries or run rebuild-*-on-board.sh"
 fi
@@ -162,8 +201,21 @@ fi
 echo "==> Install local AP portal"
 mkdir -p "${TARGET}/local-ap/static"
 if [[ -d "${REPO_ROOT}/local-ap" ]]; then
+  # Preserve an existing ap.env (SSID / passwords set from the portal).
+  KEEP_AP_ENV=""
+  if [[ -f "${TARGET}/local-ap/ap.env" ]]; then
+    KEEP_AP_ENV="$(mktemp)"
+    cp "${TARGET}/local-ap/ap.env" "${KEEP_AP_ENV}"
+  fi
   cp -a "${REPO_ROOT}/local-ap/." "${TARGET}/local-ap/"
   chmod +x "${TARGET}/local-ap/"*.sh "${TARGET}/local-ap/"*.py 2>/dev/null || true
+  if [[ -n "${KEEP_AP_ENV}" ]]; then
+    cp "${KEEP_AP_ENV}" "${TARGET}/local-ap/ap.env"
+    rm -f "${KEEP_AP_ENV}"
+  elif [[ ! -f "${TARGET}/local-ap/ap.env" && -f "${TARGET}/local-ap/ap.env.example" ]]; then
+    cp "${TARGET}/local-ap/ap.env.example" "${TARGET}/local-ap/ap.env"
+    chmod 600 "${TARGET}/local-ap/ap.env"
+  fi
 fi
 
 echo "==> Install systemd units"

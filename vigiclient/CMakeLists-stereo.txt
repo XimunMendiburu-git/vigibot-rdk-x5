@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.8)
+project(vigi_encode_stereo LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(rclcpp REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(OpenCV REQUIRED)
+
+link_directories(/usr/hobot/lib /usr/lib)
+
+add_executable(vigi-encode-stereo vigi-encode-stereo.cpp)
+target_include_directories(vigi-encode-stereo PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}
+  ${OpenCV_INCLUDE_DIRS}
+  ${rclcpp_INCLUDE_DIRS}
+  ${sensor_msgs_INCLUDE_DIRS})
+target_link_libraries(vigi-encode-stereo
+  ${rclcpp_LIBRARIES}
+  ${sensor_msgs_LIBRARIES}
+  ${OpenCV_LIBS}
+  x264
+  pthread)

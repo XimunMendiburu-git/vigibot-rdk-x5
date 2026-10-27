@@ -2,7 +2,7 @@
  * Vigibot RDK X5 — body-pose overlay encoder (full C++, no TROS/ROS)
  *   SP cam NV12 640x480 -> BPU multitask body+kps 960x544 -> draw -> libx264 -> :8043
  *
- * Usage: vigi-encode-pose WIDTH HEIGHT FPS [BITRATE_BPS]
+ * Usage: vigi-encode-pose WIDTH HEIGHT FPS [BITRATE_BPS] [ROTATE]
  */
 #include <atomic>
 #include <algorithm>
@@ -34,6 +34,8 @@ extern "C" {
 
 #include "pose_post_process.hpp"
 #include "vigi_camera.h"
+#define VIGI_USE_OPENCV 1
+#include "vigi_rotate.h"
 #include "vigi_tap.h"
 
 static std::atomic<bool> g_run{true};
@@ -368,7 +370,8 @@ static bool fill_kps_para(hbDNNTensor *kps_tensor, PoseKpsPara &para) {
 
 int main(int argc, char **argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: %s WIDTH HEIGHT FPS [BITRATE_BPS]\n", argv[0]);
+    std::fprintf(stderr,
+                 "usage: %s WIDTH HEIGHT FPS [BITRATE_BPS] [ROTATE]\n", argv[0]);
     return 1;
   }
 
@@ -376,6 +379,10 @@ int main(int argc, char **argv) {
   int H = std::atoi(argv[2]);
   int fps = std::atoi(argv[3]);
   int br = argc > 4 ? std::atoi(argv[4]) : 1500000;
+  int rotate = argc > 5 ? std::atoi(argv[5]) : 0;
+  if (const char *env = std::getenv("VIGI_ROTATE"))
+    rotate = std::atoi(env);
+  rotate = vigi_normalize_rotate(rotate);
   if (W <= 0 || W > 640)
     W = 640;
   if (H <= 0 || H > 480)
@@ -402,8 +409,8 @@ int main(int argc, char **argv) {
   signal(SIGTERM, on_sig);
 
   std::fprintf(stderr,
-               "vigi-encode-pose: SP+BPU+x264 %dx%d@%d br=%d model=%s -> :%d\n",
-               W, H, fps, br, model_path, port);
+               "vigi-encode-pose: SP+BPU+x264 %dx%d@%d br=%d rot=%d model=%s -> :%d\n",
+               W, H, fps, br, rotate, model_path, port);
 
   void *cam = vigi_open_sp_camera(W, H);
   if (!cam)
@@ -427,6 +434,7 @@ int main(int argc, char **argv) {
   const size_t model_nv12_sz =
       static_cast<size_t>(kModelW) * static_cast<size_t>(kModelH) * 3 / 2;
   std::vector<char> frame(nv12_sz);
+  std::vector<uint8_t> rot_buf(nv12_sz);
   std::vector<uint8_t> model_nv12(model_nv12_sz);
   std::vector<uint8_t> out_nv12(nv12_sz);
   std::vector<PosePerson> last_people;
@@ -456,6 +464,15 @@ int main(int argc, char **argv) {
     if (sp_vio_get_frame(cam, frame.data(), W, H, 2000) != 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
       continue;
+    }
+
+    /* Apply Vigibot CAMERAS[].ROTATE before overlay / encode (v4l2 is a no-op). */
+    {
+      auto *src = reinterpret_cast<uint8_t *>(frame.data());
+      const uint8_t *oriented =
+          vigi_nv12_apply_rotate(src, rot_buf.data(), W, H, rotate);
+      if (oriented == rot_buf.data())
+        std::memcpy(src, oriented, nv12_sz);
     }
 
     const uint8_t *encode_ptr =

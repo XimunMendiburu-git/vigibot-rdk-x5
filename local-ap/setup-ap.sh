@@ -2,11 +2,18 @@
 # Bring up a Wi-Fi access point on the USB dongle (not wlan0 / RobotMaker).
 set -euo pipefail
 
+DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -f "${DIR}/ap.env" ]]; then
+  # shellcheck disable=SC1091
+  set -a
+  # shellcheck disable=SC1090
+  source "${DIR}/ap.env"
+  set +a
+fi
 SSID="${AP_SSID:-Robot-X5}"
 PASS="${AP_PASS:-robotx5ap}"
 ADDR="${AP_ADDR:-10.42.0.1}"
 PREFIX="${AP_PREFIX:-24}"
-DIR="$(cd "$(dirname "$0")" && pwd)"
 sed -i 's/\r$//' "${DIR}/hostapd.conf" "${DIR}/dnsmasq-ap.conf" "${DIR}/setup-ap.sh" 2>/dev/null || true
 
 pick_iface() {

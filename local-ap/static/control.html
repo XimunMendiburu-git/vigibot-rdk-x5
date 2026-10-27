@@ -2,54 +2,86 @@
 <html lang="fr">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-  <title>Vigi · contrôle</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#000000">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <title>Vigi · pilotage</title>
   <link rel="stylesheet" href="/style.css">
 </head>
-<body>
-  <canvas id="fx"></canvas>
-  <div class="wrap">
-    <header class="top">
-      <div class="brand">
-        <div class="logo" aria-hidden="true">V</div>
-        <div>
-          <h1>Pilotage</h1>
-          <div class="sub"><a href="/">← état</a></div>
-        </div>
+<body class="cockpit">
+  <div class="cockpit-stage" id="cockpit">
+    <img id="view" class="cockpit-video" src="/stream.mjpg" alt="vidéo robot">
+
+    <header class="cockpit-top minimal">
+      <a class="hud-chip ghost slim" href="/" id="btn-home" title="Retour">←</a>
+      <div class="kbd-switch pc-only" role="group" aria-label="Disposition clavier">
+        <button type="button" class="hud-chip slim kbd-opt" id="kbd-azerty" data-layout="azerty" title="Clavier AZERTY">AZ</button>
+        <button type="button" class="hud-chip slim kbd-opt" id="kbd-qwerty" data-layout="qwerty" title="Clavier QWERTY">QW</button>
       </div>
-      <div class="chip"><i class="dot spin" id="vid-dot"></i><span id="vmsg">vidéo</span></div>
+      <div class="hud-chip mono slim pc-only" id="pc-status">ZQSD · flèches</div>
+      <button type="button" class="hud-chip ghost slim" id="btn-immerse" title="Plein écran (F)">⛶</button>
+      <button type="button" class="hud-chip danger slim" id="stop" title="Arrêt / redémarrage">■</button>
     </header>
-    <main>
-      <div class="stage scanline">
-        <img id="view" src="/stream.mjpg" alt="vidéo robot">
-        <div class="hud">
-          <b class="tl"></b><b class="tr"></b><b class="bl"></b><b class="br"></b>
-          <div class="live">● LIVE</div>
+
+    <div class="cockpit-controls" id="controls">
+      <aside class="cockpit-left">
+        <div class="stick-caption pc-only" id="drive-caption">Conduite <kbd>ZQSD</kbd></div>
+        <div class="stick-pad">
+          <div class="stick glass" id="drive"><div class="knob"></div></div>
         </div>
-      </div>
-      <div class="telemetry">
-        <div class="tel"><b id="t-drv">0</b><span>DRIVE</span></div>
-        <div class="tel"><b id="t-trn">0</b><span>TURN</span></div>
-        <div class="tel"><b id="t-pan">0</b><span>PAN</span></div>
-        <div class="tel"><b id="t-tlt">0</b><span>TILT</span></div>
-      </div>
-      <div class="sticks">
-        <div class="stick-wrap">
-          <div class="sub">Conduite</div>
-          <div class="stick" id="drive"><div class="knob"></div></div>
+      </aside>
+
+      <aside class="cockpit-right">
+        <div class="stick-caption pc-only" id="look-caption">Caméra <kbd>↑↓←→</kbd></div>
+        <div class="orbit-pad" id="look-orbit" aria-label="Stick droit">
+          <!-- Arc nord → ouest, hors du stick (0° = nord, −90° = ouest) -->
+          <button type="button" class="orbit-btn mode active" id="mode-turret" data-mode="turret" style="--a:0deg" title="Tourelle (T)">
+            <span class="orbit-ico">◎</span>
+            <span class="orbit-lab">Tourelle</span>
+          </button>
+          <button type="button" class="orbit-btn mode" id="mode-grip" data-mode="grip" style="--a:-30deg" title="Pince (P)">
+            <span class="orbit-ico">⊓</span>
+            <span class="orbit-lab">Pince</span>
+          </button>
+          <button type="button" class="orbit-btn" id="buzz" style="--a:-60deg" title="Buzzer (B)">
+            <span class="orbit-ico">♪</span>
+            <span class="orbit-lab">Son</span>
+          </button>
+          <button type="button" class="orbit-btn off" id="servo-pwr" style="--a:-90deg" title="IR gauche / switch0 (V)" aria-pressed="false">
+            <span class="orbit-ico">⌁</span>
+            <span class="orbit-lab">IR</span>
+          </button>
+          <div class="stick glass" id="look"><div class="knob"></div></div>
         </div>
-        <div class="stick-wrap">
-          <div class="sub">Tourelle</div>
-          <div class="stick" id="look"><div class="knob"></div></div>
-        </div>
-      </div>
-      <div class="bar">
-        <button class="btn" id="buzz">Buzzer</button>
-        <button class="btn danger" id="stop">Stop</button>
-      </div>
-    </main>
+      </aside>
+    </div>
+
+    <footer class="pc-help pc-only" id="pc-help">
+      <span id="help-drive"><kbd>Z Q S D</kbd> conduite</span>
+      <span><kbd>↑ ↓ ← →</kbd> tourelle / pince</span>
+      <span><kbd>T</kbd>/<kbd>P</kbd> mode</span>
+      <span><kbd>B</kbd> buzzer</span>
+      <span><kbd>V</kbd> IR gauche</span>
+      <span><kbd>Espace</kbd> frein</span>
+      <span><kbd>F</kbd> plein écran</span>
+    </footer>
   </div>
-  <script src="/theme.js"></script>
+
+  <div id="power-modal" class="power-modal" hidden>
+    <div class="power-sheet" role="dialog" aria-modal="true" aria-labelledby="power-title">
+      <h2 id="power-title">Contrôle robot</h2>
+      <p class="power-sub">Choisissez une action</p>
+      <button type="button" class="btn power-halt" id="power-halt">Arrêt complet</button>
+      <button type="button" class="btn power-reboot" id="power-reboot">Redémarrage</button>
+      <button type="button" class="btn ghost" id="power-cancel">Annuler</button>
+      <p class="sub" id="power-msg"></p>
+    </div>
+  </div>
+
   <script src="/control.js"></script>
 </body>
 </html>

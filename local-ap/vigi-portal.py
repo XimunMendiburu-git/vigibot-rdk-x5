@@ -23,9 +23,173 @@ VIDEO_PORT = int(os.environ.get("VIGI_LOCAL_VIDEO_PORT", "8050"))
 ENCODE = os.environ.get("VIGI_ENCODE", "/usr/local/vigiclient/vigi-encode-x264")
 GPIO_SOCK = os.environ.get("VIGI_GPIO_SOCK", "/run/vigi-gpio.sock")
 GPIO_HELPER = os.environ.get("VIGI_GPIO_HELPER", "/usr/local/vigiclient/rdk-gpio-helper")
-AP_SSID = os.environ.get("AP_SSID", "Robot-X5")
-AP_PASS = os.environ.get("AP_PASS", "robotx5ap")
+AP_ENV = Path(os.environ.get("VIGI_AP_ENV", "/usr/local/vigiclient/local-ap/ap.env"))
+ROBOT_JSON = Path(os.environ.get("VIGI_ROBOT_JSON", "/etc/vigibot/robot.json"))
+ROBOT_JSON_ALT = Path("/usr/local/vigiclient/robot.json")
 AP_ADDR = os.environ.get("AP_ADDR", "10.42.0.1")
+LOCAL_DRIVE_LOCK = Path(os.environ.get("VIGI_LOCAL_DRIVE_LOCK", "/run/vigi-local-drive"))
+
+
+def _parse_env_file(path: Path) -> dict:
+    out = {}
+    if not path.is_file():
+        return out
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def load_ap_identity():
+    env = _parse_env_file(AP_ENV)
+    ssid = env.get("AP_SSID") or os.environ.get("AP_SSID", "Robot-X5")
+    password = env.get("AP_PASS") or os.environ.get("AP_PASS", "robotx5ap")
+    sync_raw = env.get("SYNC_ROBOT", os.environ.get("SYNC_ROBOT", "1"))
+    sync = str(sync_raw).strip().lower() not in ("0", "false", "no", "off")
+    return {"ssid": ssid, "password": password, "sync": sync}
+
+
+def save_ap_env(ssid: str, password: str, sync: bool):
+    AP_ENV.parent.mkdir(parents=True, exist_ok=True)
+    body = (
+        f"AP_SSID={ssid}\n"
+        f"AP_PASS={password}\n"
+        f"AP_ADDR={AP_ADDR}\n"
+        f"SYNC_ROBOT={'1' if sync else '0'}\n"
+    )
+    AP_ENV.write_text(body, encoding="utf-8")
+    try:
+        os.chmod(AP_ENV, 0o600)
+    except OSError:
+        pass
+
+
+def load_robot_identity():
+    for path in (ROBOT_JSON, ROBOT_JSON_ALT):
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and ("NAME" in data or "PASSWORD" in data):
+                return {
+                    "name": str(data.get("NAME") or ""),
+                    "password": str(data.get("PASSWORD") or ""),
+                    "path": str(path),
+                }
+        except (OSError, json.JSONDecodeError):
+            continue
+    return {"name": "", "password": "", "path": str(ROBOT_JSON)}
+
+
+def write_robot_identity(name: str, password: str):
+    paths = []
+    for path in (ROBOT_JSON, ROBOT_JSON_ALT):
+        if path.is_file() or path == ROBOT_JSON:
+            paths.append(path)
+    # de-dupe while keeping order
+    seen = set()
+    uniq = []
+    for p in paths:
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        uniq.append(p)
+    written = []
+    for path in uniq:
+        data = {}
+        if path.is_file():
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        if not isinstance(data, dict):
+            data = {}
+        data["NAME"] = name
+        data["PASSWORD"] = password
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        written.append(str(path))
+    return written
+
+
+def apply_identity(body: dict):
+    ap = load_ap_identity()
+    robot = load_robot_identity()
+    sync = bool(body.get("sync", ap["sync"]))
+    ap_ssid = body.get("ap_ssid") if isinstance(body.get("ap_ssid"), str) else ap["ssid"]
+    ap_pass = (
+        body.get("ap_password")
+        if isinstance(body.get("ap_password"), str)
+        else ap["password"]
+    )
+    ap_ssid = ap_ssid.strip()
+    if not ap_ssid or len(ap_ssid) > 32:
+        return {"ok": False, "error": "SSID AP invalide (1–32 caractères)"}
+    if len(ap_pass) < 8 or len(ap_pass) > 63:
+        return {"ok": False, "error": "Mot de passe AP : 8 à 63 caractères"}
+    if sync:
+        robot_name = ap_ssid
+        robot_pass = ap_pass
+    else:
+        robot_name = (
+            body.get("robot_name")
+            if isinstance(body.get("robot_name"), str)
+            else robot["name"]
+        )
+        robot_pass = (
+            body.get("robot_password")
+            if isinstance(body.get("robot_password"), str)
+            else robot["password"]
+        )
+        robot_name = str(robot_name).strip()
+        if not robot_name:
+            return {"ok": False, "error": "Nom du robot requis"}
+        if not robot_pass:
+            return {"ok": False, "error": "Mot de passe du robot requis"}
+
+    ap_changed = ap_ssid != ap["ssid"] or ap_pass != ap["password"]
+    robot_changed = robot_name != robot["name"] or robot_pass != robot["password"]
+
+    save_ap_env(ap_ssid, ap_pass, sync)
+    written = write_robot_identity(robot_name, robot_pass)
+
+    ap_restarted = False
+    vigi_restarted = False
+    if ap_changed:
+        r = sh(["systemctl", "restart", "vigi-ap"], timeout=30)
+        ap_restarted = r.returncode == 0
+        # Keep portal env in sync for subsequent status() calls.
+        os.environ["AP_SSID"] = ap_ssid
+        os.environ["AP_PASS"] = ap_pass
+    if robot_changed:
+        r = sh(["systemctl", "restart", "vigiclient"], timeout=30)
+        vigi_restarted = r.returncode == 0
+
+    return {
+        "ok": True,
+        "ap_restarted": ap_restarted,
+        "vigiclient_restarted": vigi_restarted,
+        "written": written,
+        "identity": {
+            "sync": sync,
+            "robot_name": robot_name,
+            "robot_password": robot_pass,
+        },
+        "ap": {"ssid": ap_ssid, "password": ap_pass, "url": f"http://{AP_ADDR}/"},
+    }
+
+
+# Populate module-level defaults from ap.env (overrides bare Environment=).
+_ap0 = load_ap_identity()
+AP_SSID = _ap0["ssid"]
+AP_PASS = _ap0["password"]
 
 # BCM pins from the official Vigibot hardware map
 WHEELS = (
@@ -36,7 +200,14 @@ WHEELS = (
 )
 SERVO_PAN = 5
 SERVO_TILT = 6
+SERVO_CLAW = 7       # gripper open/close (BCM)
+SERVO_GRIP_TILT = 8  # gripper tilt (BCM)
 BUZZER = 4
+# Vigibot COMMANDS1 / switch0 = left IR illuminator (BCM13 → GPIO357)
+IR_LEFT_BCM = int(os.environ.get("VIGI_IR_LEFT_BCM", "13"))
+_last_servos = {"pan": 0.0, "tilt": 0.0, "claw": 0.0, "grip": 0.0}
+_ir_left_on = False
+_ffmpeg_in_q: queue.Queue | None = None
 
 CAPTIVE_PATHS = {
     "/generate_204",
@@ -119,6 +290,8 @@ def status():
         temp = round(int(temp_raw) / 1000.0, 1)
     except ValueError:
         temp = 0.0
+    ap = load_ap_identity()
+    robot = load_robot_identity()
     return {
         "ok": True,
         "time": int(time.time()),
@@ -126,7 +299,17 @@ def status():
         "temp_c": temp,
         "cpu_pct": cpu_pct(),
         "wifi": wifi_info(),
-        "ap": {"ssid": AP_SSID, "password": AP_PASS, "url": f"http://{AP_ADDR}/"},
+        "ap": {
+            "ssid": ap["ssid"],
+            "password": ap["password"],
+            "url": f"http://{AP_ADDR}/",
+        },
+        "identity": {
+            "sync": ap["sync"],
+            "robot_name": robot["name"],
+            "robot_password": robot["password"],
+            "robot_json": robot["path"],
+        },
         "vigiclient": sh(["systemctl", "is-active", "vigiclient"]).stdout.strip(),
         "encoder": (_encoder is not None and _encoder.poll() is None)
         or tap_alive(),
@@ -193,22 +376,20 @@ def helper_running():
 
 
 def ensure_gpio_helper():
-    global _gpio_helper
+    """Ensure /run/vigi-gpio.sock exists.
+
+    Never spawn the helper from the portal cgroup: on portal stop, systemd would
+    kill it and its cleanup unlinks the socket, breaking local drive.
+    The helper is owned by vigiclient (stdin + unix socket).
+    """
     if os.path.exists(GPIO_SOCK):
-        return True
-    if helper_running():
         return True
     if not os.path.isfile(GPIO_HELPER):
         return False
-    _gpio_helper = subprocess.Popen(
-        [GPIO_HELPER],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        env=os.environ.copy(),
-    )
-    for _ in range(20):
-        time.sleep(0.1)
+    # Socket path missing (often after an old portal-spawned helper exited).
+    sh(["systemctl", "try-restart", "vigiclient"], timeout=40)
+    for _ in range(50):
+        time.sleep(0.15)
         if os.path.exists(GPIO_SOCK):
             return True
     return os.path.exists(GPIO_SOCK)
@@ -265,19 +446,62 @@ def wheel(pins, value):
         gpio_send(f"out {b} 1")
 
 
-def apply_drive(drive, turn, pan, tilt, buzzer):
-    global _last_cmd
+def _servo_us(value):
+    # Soft travel only: ±5µs per unit → 1150..1850 at ±70, never 500/2500
+    # (hard end-stops stall and jam the head/gripper servos).
+    return clamp(int(1500 + clamp(float(value), -100, 100) * 5), 1100, 1900)
+
+
+def touch_local_drive_lock():
+    """Tell vigiclient (rdk-pigpio.js) to yield motors/servos to the local portal."""
+    try:
+        LOCAL_DRIVE_LOCK.write_text(str(time.time()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def set_ir_left(on: bool):
+    """Vigibot switch0 / left infrared illuminator."""
+    global _ir_left_on
+    _ir_left_on = bool(on)
+    gpio_send(f"out {IR_LEFT_BCM} {1 if _ir_left_on else 0}")
+
+
+def apply_drive(
+    drive,
+    turn,
+    pan,
+    tilt,
+    buzzer,
+    claw=None,
+    grip=None,
+    motors_only=False,
+    ir_left=None,
+):
+    global _last_cmd, _last_servos
+    touch_local_drive_lock()
     drive = clamp(float(drive), -100, 100)
     turn = clamp(float(turn), -100, 100)
     left = clamp(drive + turn, -100, 100)
     right = clamp(drive - turn, -100, 100)
     for pins, val in zip(WHEELS, (left, right, left, right)):
         wheel(pins, val)
-    pan_us = int(1500 + clamp(float(pan), -100, 100) * 8)
-    tilt_us = int(1500 + clamp(float(tilt), -100, 100) * 8)
-    gpio_send(f"servo {SERVO_PAN} {clamp(pan_us, 500, 2500)}")
-    gpio_send(f"servo {SERVO_TILT} {clamp(tilt_us, 500, 2500)}")
     gpio_send(f"pwm {BUZZER} {180 if buzzer else 0}")
+    if ir_left is not None:
+        set_ir_left(ir_left)
+    if not motors_only:
+        if pan is not None:
+            _last_servos["pan"] = clamp(float(pan), -100, 100)
+        if tilt is not None:
+            _last_servos["tilt"] = clamp(float(tilt), -100, 100)
+        if claw is not None:
+            _last_servos["claw"] = clamp(float(claw), -100, 100)
+        if grip is not None:
+            _last_servos["grip"] = clamp(float(grip), -100, 100)
+        gpio_send(f"servo {SERVO_PAN} {_servo_us(_last_servos['pan'])}")
+        gpio_send(f"servo {SERVO_TILT} {_servo_us(_last_servos['tilt'])}")
+        gpio_send(f"servo {SERVO_CLAW} {_servo_us(_last_servos['claw'])}")
+        gpio_send(f"servo {SERVO_GRIP_TILT} {_servo_us(_last_servos['grip'])}")
     _last_cmd = time.time()
 
 
@@ -286,7 +510,8 @@ def failsafe_loop():
     while not _stop:
         time.sleep(0.2)
         if _last_cmd and time.time() - _last_cmd > 0.5:
-            apply_drive(0, 0, 0, 0, False)
+            # Stop motors / buzzer but hold servo pose (pince / tourelle).
+            apply_drive(0, 0, None, None, False, motors_only=True)
             _last_cmd = 0.0
 
 
@@ -388,20 +613,50 @@ def _remember_h264(data):
 
 
 def _feed_ffmpeg(data):
-    global _ffmpeg
-    if not _ffmpeg or _ffmpeg.poll() is not None:
+    """Non-blocking: never stall the H.264 TAP (that would lag Vigibot cloud)."""
+    q = _ffmpeg_in_q
+    if not q:
         return
     try:
-        _ffmpeg.stdin.write(data)
-        _ffmpeg.stdin.flush()
-    except OSError:
-        stop_ffmpeg()
+        q.put_nowait(data)
+    except queue.Full:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            q.put_nowait(data)
+        except queue.Full:
+            pass
+
+
+def _ffmpeg_writer():
+    """Drain TAP chunks into ffmpeg stdin; drop rather than block."""
+    global _ffmpeg
+    while not _stop:
+        q = _ffmpeg_in_q
+        proc = _ffmpeg
+        if not q or not proc or proc.poll() is not None:
+            time.sleep(0.05)
+            continue
+        try:
+            chunk = q.get(timeout=0.25)
+        except queue.Empty:
+            continue
+        try:
+            proc.stdin.write(chunk)
+            proc.stdin.flush()
+        except OSError:
+            stop_ffmpeg()
+            return
 
 
 def start_ffmpeg():
-    global _ffmpeg
+    global _ffmpeg, _ffmpeg_in_q
     if _ffmpeg and _ffmpeg.poll() is None:
         return
+    _ffmpeg_in_q = queue.Queue(maxsize=3)
+    # Low-latency MJPEG: no forced fps (that buffers), small probe, fast scale.
     _ffmpeg = subprocess.Popen(
         [
             "ffmpeg",
@@ -409,24 +664,26 @@ def start_ffmpeg():
             "-loglevel",
             "error",
             "-fflags",
-            "nobuffer+discardcorrupt",
+            "nobuffer+flush_packets+discardcorrupt",
             "-flags",
             "low_delay",
+            "-probesize",
+            "32",
+            "-analyzeduration",
+            "0",
             "-f",
             "h264",
             "-i",
             "pipe:0",
             "-an",
             "-vf",
-            "scale=640:480",
-            "-r",
-            "12",
+            "scale=640:360:flags=fast_bilinear",
+            "-c:v",
+            "mjpeg",
             "-q:v",
-            "8",
+            "5",
             "-f",
             "image2pipe",
-            "-vcodec",
-            "mjpeg",
             "pipe:1",
         ],
         stdin=subprocess.PIPE,
@@ -436,18 +693,18 @@ def start_ffmpeg():
     )
     if _h264_gop:
         try:
-            _ffmpeg.stdin.write(bytes(_h264_gop))
-            _ffmpeg.stdin.flush()
-        except OSError:
-            stop_ffmpeg()
-            return
+            _ffmpeg_in_q.put_nowait(bytes(_h264_gop))
+        except queue.Full:
+            pass
+    threading.Thread(target=_ffmpeg_writer, daemon=True).start()
     threading.Thread(target=_ffmpeg_reader, daemon=True).start()
 
 
 def stop_ffmpeg():
-    global _ffmpeg
+    global _ffmpeg, _ffmpeg_in_q
     proc = _ffmpeg
     _ffmpeg = None
+    _ffmpeg_in_q = None
     if not proc:
         return
     try:
@@ -643,6 +900,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/theme.js":
             self._file("theme.js", "application/javascript")
             return
+        if path in ("/manifest.webmanifest", "/manifest.json"):
+            self._file("manifest.webmanifest", "application/manifest+json")
+            return
         if path == "/api/status":
             self._json(status())
             return
@@ -672,10 +932,8 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         jpg = q.get(timeout=2.0)
                     except queue.Empty:
-                        if _last_jpeg:
-                            jpg = _last_jpeg
-                        else:
-                            continue
+                        # Do not replay a stale JPEG (ghost / old-frame artefacts).
+                        continue
                     header = (
                         b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
                         + str(len(jpg)).encode()
@@ -729,15 +987,57 @@ class Handler(BaseHTTPRequestHandler):
             password = body.get("password") if isinstance(body.get("password"), str) else ""
             self._json(wifi_connect(ssid, password))
             return
+        if path == "/api/identity":
+            self._json(apply_identity(body))
+            return
         if path == "/api/drive":
+            # switch0 / left IR — accept ir_left or legacy servos_on
+            ir_raw = body.get("ir_left", body.get("servos_on", _ir_left_on))
+            if isinstance(ir_raw, str):
+                ir_left = ir_raw.strip().lower() not in ("0", "false", "no", "off")
+            else:
+                ir_left = bool(ir_raw)
             apply_drive(
                 body.get("drive", 0),
                 body.get("turn", 0),
                 body.get("pan", 0),
                 body.get("tilt", 0),
                 bool(body.get("buzzer", False)),
+                claw=body.get("claw", 0),
+                grip=body.get("grip", 0),
+                ir_left=ir_left,
             )
-            self._json({"ok": True})
+            self._json({"ok": True, "ir_left": ir_left, "switch0": ir_left})
+            return
+        if path == "/api/power":
+            action = str(body.get("action") or "").strip().lower()
+
+            def _power_cmd(cmd):
+                try:
+                    apply_drive(0, 0, None, None, False, motors_only=True)
+                    set_ir_left(False)
+                except Exception:
+                    pass
+                time.sleep(0.4)
+                sh(cmd, timeout=5)
+
+            if action == "halt":
+                threading.Thread(
+                    target=_power_cmd,
+                    args=(["systemctl", "poweroff", "--no-wall"],),
+                    daemon=True,
+                ).start()
+                self._json({"ok": True, "action": "halt"})
+                return
+            if action == "reboot":
+                threading.Thread(
+                    target=_power_cmd,
+                    args=(["systemctl", "reboot", "--no-wall"],),
+                    daemon=True,
+                ).start()
+                self._json({"ok": True, "action": "reboot"})
+                return
+            self._json({"ok": False, "error": "action invalide (halt|reboot)"})
             return
         self.send_error(404)
 

@@ -30,6 +30,7 @@ extern "C" {
 }
 
 #include "vigi_camera.h"
+#include "vigi_rotate.h"
 #include "vigi_tap.h"
 
 static std::atomic<bool> g_run{true};
@@ -40,6 +41,7 @@ struct StreamParams {
   int H = 480;
   int fps = 30;
   int br = 1500000;
+  int rotate = 0;
   int port = 8043;
   bool stdin_mode = false;
 };
@@ -53,7 +55,7 @@ static StreamParams parse_params(int argc, char **argv) {
   }
   if (argc < base + 3) {
     std::fprintf(stderr,
-                 "usage: %s [--stdin] WIDTH HEIGHT FPS [BITRATE_BPS]\n",
+                 "usage: %s [--stdin] WIDTH HEIGHT FPS [BITRATE_BPS] [ROTATE]\n",
                  argv[0]);
     std::exit(1);
   }
@@ -62,6 +64,10 @@ static StreamParams parse_params(int argc, char **argv) {
   p.H = std::atoi(argv[base + 1]);
   p.fps = std::atoi(argv[base + 2]);
   p.br = argc > base + 3 ? std::atoi(argv[base + 3]) : 1500000;
+  p.rotate = argc > base + 4 ? std::atoi(argv[base + 4]) : 0;
+  if (const char *env = std::getenv("VIGI_ROTATE"))
+    p.rotate = std::atoi(env);
+  p.rotate = vigi_normalize_rotate(p.rotate);
 
   /* 1280x720 VPS open fails on SC230AI — stay at 640x480. */
   if (p.W <= 0 || p.W > 640)
@@ -266,9 +272,9 @@ int main(int argc, char **argv) {
   signal(SIGTERM, on_sig);
 
   std::fprintf(stderr,
-               "vigi-encode-x264: %s libx264 CB %dx%d@%d br=%d -> :%d\n",
+               "vigi-encode-x264: %s libx264 CB %dx%d@%d br=%d rot=%d -> :%d\n",
                sp.stdin_mode ? "stdin NV12 +" : "SP cam +", sp.W, sp.H, sp.fps,
-               sp.br, sp.port);
+               sp.br, sp.rotate, sp.port);
 
   X264Enc enc;
   if (!enc.open(sp.W, sp.H, sp.fps, sp.br)) {
@@ -280,6 +286,7 @@ int main(int argc, char **argv) {
   const size_t nv12_sz =
       static_cast<size_t>(sp.W) * static_cast<size_t>(sp.H) * 3 / 2;
   std::vector<char> frame(nv12_sz);
+  std::vector<uint8_t> rot_buf(nv12_sz);
   int64_t pts = 0;
   uint64_t n = 0;
   int sock = -1;
@@ -315,8 +322,10 @@ int main(int argc, char **argv) {
       }
     }
 
-    int got = enc.encode_nv12(reinterpret_cast<uint8_t *>(frame.data()), pts++,
-                              sock, need_key);
+    const uint8_t *src = reinterpret_cast<uint8_t *>(frame.data());
+    const uint8_t *oriented =
+        vigi_nv12_apply_rotate(src, rot_buf.data(), sp.W, sp.H, sp.rotate);
+    int got = enc.encode_nv12(oriented, pts++, sock, need_key);
     if (got == -2) {
       need_key = true;
       continue;

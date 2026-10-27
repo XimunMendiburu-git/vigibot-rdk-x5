@@ -18,11 +18,13 @@ Environment=AP_SSID=Robot-X5
 Environment=AP_PASS=robotx5ap
 Environment=AP_ADDR=10.42.0.1
 Environment=LD_LIBRARY_PATH=/usr/hobot/lib:/usr/lib
+EnvironmentFile=-/usr/local/vigiclient/local-ap/ap.env
 ExecStart=/usr/bin/python3 /usr/local/vigiclient/local-ap/vigi-portal.py
 Restart=always
 RestartSec=2
 TimeoutStopSec=8
-KillMode=mixed
+# process: do not kill rdk-gpio-helper if it was ever parented here (shared with vigiclient)
+KillMode=process
 
 [Install]
 WantedBy=multi-user.target
