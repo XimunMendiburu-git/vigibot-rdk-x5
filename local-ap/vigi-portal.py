@@ -206,8 +206,14 @@ BUZZER = 4
 # Vigibot COMMANDS1 / switch0 = left IR illuminator (BCM13 → GPIO357)
 IR_LEFT_BCM = int(os.environ.get("VIGI_IR_LEFT_BCM", "13"))
 _last_servos = {"pan": 0.0, "tilt": 0.0, "claw": 0.0, "grip": 0.0}
+# Last µs actually sent to the helper (None = never). Avoid 25 Hz identical spam.
+_last_servo_us = {"pan": None, "tilt": None, "claw": None, "grip": None}
+_last_buzzer_pwm = None
 _ir_left_on = False
+_ir_left_sent = None  # last GPIO level actually written
 _ffmpeg_in_q: queue.Queue | None = None
+# Fresh while /control is open (heartbeat). Vigiclient yields actuators.
+_pilot_last_seen = 0.0
 
 CAPTIVE_PATHS = {
     "/generate_204",
@@ -460,11 +466,33 @@ def touch_local_drive_lock():
         pass
 
 
+def pilot_heartbeat():
+    """Keep AP ownership while /control is open (page heartbeat)."""
+    global _pilot_last_seen
+    _pilot_last_seen = time.time()
+    touch_local_drive_lock()
+    return {"ok": True, "lock_ms": int(os.environ.get("VIGI_LOCAL_DRIVE_MS", "5000"))}
+
+
+def _servo_send_if_changed(name, bcm, value):
+    """Emit servo only when the pulse width actually changes."""
+    us = _servo_us(value)
+    if _last_servo_us.get(name) == us:
+        return False
+    _last_servo_us[name] = us
+    gpio_send(f"servo {bcm} {us}")
+    return True
+
+
 def set_ir_left(on: bool):
     """Vigibot switch0 / left infrared illuminator."""
-    global _ir_left_on
-    _ir_left_on = bool(on)
-    gpio_send(f"out {IR_LEFT_BCM} {1 if _ir_left_on else 0}")
+    global _ir_left_on, _ir_left_sent
+    want = bool(on)
+    _ir_left_on = want
+    if _ir_left_sent is want:
+        return
+    _ir_left_sent = want
+    gpio_send(f"out {IR_LEFT_BCM} {1 if want else 0}")
 
 
 def apply_drive(
@@ -478,7 +506,7 @@ def apply_drive(
     motors_only=False,
     ir_left=None,
 ):
-    global _last_cmd, _last_servos
+    global _last_cmd, _last_servos, _last_buzzer_pwm
     touch_local_drive_lock()
     drive = clamp(float(drive), -100, 100)
     turn = clamp(float(turn), -100, 100)
@@ -486,7 +514,10 @@ def apply_drive(
     right = clamp(drive - turn, -100, 100)
     for pins, val in zip(WHEELS, (left, right, left, right)):
         wheel(pins, val)
-    gpio_send(f"pwm {BUZZER} {180 if buzzer else 0}")
+    buzz_pwm = 180 if buzzer else 0
+    if buzz_pwm != _last_buzzer_pwm:
+        _last_buzzer_pwm = buzz_pwm
+        gpio_send(f"pwm {BUZZER} {buzz_pwm}")
     if ir_left is not None:
         set_ir_left(ir_left)
     if not motors_only:
@@ -498,10 +529,10 @@ def apply_drive(
             _last_servos["claw"] = clamp(float(claw), -100, 100)
         if grip is not None:
             _last_servos["grip"] = clamp(float(grip), -100, 100)
-        gpio_send(f"servo {SERVO_PAN} {_servo_us(_last_servos['pan'])}")
-        gpio_send(f"servo {SERVO_TILT} {_servo_us(_last_servos['tilt'])}")
-        gpio_send(f"servo {SERVO_CLAW} {_servo_us(_last_servos['claw'])}")
-        gpio_send(f"servo {SERVO_GRIP_TILT} {_servo_us(_last_servos['grip'])}")
+        _servo_send_if_changed("pan", SERVO_PAN, _last_servos["pan"])
+        _servo_send_if_changed("tilt", SERVO_TILT, _last_servos["tilt"])
+        _servo_send_if_changed("claw", SERVO_CLAW, _last_servos["claw"])
+        _servo_send_if_changed("grip", SERVO_GRIP_TILT, _last_servos["grip"])
     _last_cmd = time.time()
 
 
@@ -509,6 +540,9 @@ def failsafe_loop():
     global _last_cmd
     while not _stop:
         time.sleep(0.2)
+        # Keep lock fresh while a control page heartbeats (even if sticks idle).
+        if _pilot_last_seen and time.time() - _pilot_last_seen < 3.0:
+            touch_local_drive_lock()
         if _last_cmd and time.time() - _last_cmd > 0.5:
             # Stop motors / buzzer but hold servo pose (pince / tourelle).
             apply_drive(0, 0, None, None, False, motors_only=True)
@@ -990,7 +1024,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/identity":
             self._json(apply_identity(body))
             return
+        if path == "/api/pilot-lock":
+            self._json(pilot_heartbeat())
+            return
         if path == "/api/drive":
+            # Presence on /control also refreshes the Vigibot yield lock.
+            pilot_heartbeat()
             # switch0 / left IR — accept ir_left or legacy servos_on
             ir_raw = body.get("ir_left", body.get("servos_on", _ir_left_on))
             if isinstance(ir_raw, str):

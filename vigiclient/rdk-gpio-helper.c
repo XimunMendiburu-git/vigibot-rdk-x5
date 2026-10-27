@@ -27,15 +27,11 @@
 #define MOTOR_PERIOD_NS (1000000000L / MOTOR_HZ)
 #define SERVO_PERIOD_NS (1000000000L / SERVO_HZ)
 #define MAX_SOFT_CHANNELS 32
-#define MAX_SERVO_EVENTS (MAX_SOFT_CHANNELS * 2)
-/* Defaults from the last "better" build — no extra anti-artifact features. */
-#define SERVO_HYST_US_DEFAULT 60
-#define SERVO_QUANTUM_US_DEFAULT 40
-#define SERVO_MAX_VEL_US_DEFAULT 40
-#define SERVO_MAX_ACCEL_US_DEFAULT 2
-#define SERVO_HOLD_BREAK_US_DEFAULT 200
-#define SERVO_HOLD_FRAMES_DEFAULT 10
-#define SERVO_BUSY_NS 2500000L
+/* Same envelope as the validated softPWM.cpp sweep (avoid 500/2500 stalls). */
+#define PULSE_MIN_US 600
+#define PULSE_MAX_US 2400
+/* Ignore sub-noise command spam from Node refreshes (not a motion filter). */
+#define SERVO_CMD_HYST_US_DEFAULT 8
 
 typedef enum {
     SOFT_NONE = 0,
@@ -47,27 +43,18 @@ typedef struct {
     int bcm;
     int physical;
     soft_mode_t mode;
-    int value;               /* pulse currently emitted (µs) */
-    int target;              /* commanded pulse (µs) */
-    int vel_us;              /* signed slew speed (µs per frame) */
-    int hold_us;             /* frozen pulse while hold_locked */
-    int settled_frames;      /* consecutive settled frames */
-    bool hold_locked;        /* ignore small target noise after settle */
+    int value;               /* pulse currently emitted (µs), 0 = off */
+    int target;              /* commanded pulse (µs), snapped each frame */
+    int64_t last_change_ns;  /* last target change (idle detach) */
     long period_ns;          /* motor soft-PWM period (pwmFrequency) */
-    int64_t last_change_ns;  /* monotonic ns of last accepted target update */
     bool running;
     pthread_t thread;
     pthread_mutex_t lock;
 } soft_channel_t;
 
-static int servo_hyst_us = SERVO_HYST_US_DEFAULT;
-static int servo_quantum_us = SERVO_QUANTUM_US_DEFAULT;
-static int servo_max_vel_us = SERVO_MAX_VEL_US_DEFAULT;
-static int servo_max_accel_us = SERVO_MAX_ACCEL_US_DEFAULT;
-static int servo_hold_break_us = SERVO_HOLD_BREAK_US_DEFAULT;
-static int servo_hold_frames = SERVO_HOLD_FRAMES_DEFAULT;
-/* 0 = keep driving 50 Hz forever; >0 = stop pulses after idle (servo goes limp). */
-static int servo_idle_detach_ms = 0;
+static int servo_cmd_hyst_us = SERVO_CMD_HYST_US_DEFAULT;
+/* 0 = keep 50 Hz forever; >0 = release pin after idle (stops hold buzz). */
+static int servo_idle_detach_ms = 700;
 
 typedef struct {
     int bcm;
@@ -79,12 +66,6 @@ typedef struct {
     long period_ns;
 } hardware_channel_t;
 
-typedef struct {
-    long offset_ns;
-    int physical;
-    int level;
-} servo_event_t;
-
 static volatile sig_atomic_t stopping = 0;
 static const char *gpio_sock_path = "/run/vigi-gpio.sock";
 static int gpio_sock_lfd = -1;
@@ -94,11 +75,14 @@ static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
 static soft_channel_t soft_channels[MAX_SOFT_CHANNELS];
 static int soft_count = 0;
 static bool hardware_pwm_enabled = false;
-static pthread_t servo_thread;
-static bool servo_thread_running = false;
 static pthread_mutex_t channels_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool left_ir_prepared = false;
-static unsigned servo_glitch_count = 0;
+static bool servo_mlocked = false;
+static int ncpus = 1;
+/* CPU for the single sequential servo engine; -1 = last online CPU. */
+static int servo_cpu_base = -1;
+static pthread_t servo_thread;
+static bool servo_thread_running = false;
 
 /*
  * Official Vigibot Raspberry Pi BCM numbering mapped to the physical RDK X5
@@ -166,51 +150,36 @@ static void sleep_until(const struct timespec *deadline)
     }
 }
 
-/*
- * Sleep until shortly before the deadline, then spin for the last busy window.
- * Improves falling-edge accuracy under video/BPU load vs pure nanosleep.
- */
-static void sleep_until_edge(const struct timespec *deadline, long busy_ns)
-{
-    struct timespec now;
-    struct timespec soft = *deadline;
-
-    if (busy_ns > 0) {
-        soft.tv_nsec -= busy_ns;
-        while (soft.tv_nsec < 0) {
-            soft.tv_nsec += 1000000000L;
-            soft.tv_sec--;
-        }
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec < soft.tv_sec ||
-            (now.tv_sec == soft.tv_sec && now.tv_nsec < soft.tv_nsec)) {
-            sleep_until(&soft);
-        }
-    }
-
-    while (!stopping) {
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        if (now.tv_sec > deadline->tv_sec ||
-            (now.tv_sec == deadline->tv_sec &&
-             now.tv_nsec >= deadline->tv_nsec)) {
-            break;
-        }
-    }
-}
-
 static void set_realtime_priority(int priority)
 {
     struct sched_param param = {.sched_priority = priority};
     pthread_setschedparam(pthread_self(), SCHED_FIFO, &param);
 }
 
-static int quantize_servo_us(int pulse_us)
+static void pin_self_to_cpu(int cpu)
 {
-    if (pulse_us <= 0) {
-        return 0;
+    cpu_set_t set;
+
+    if (cpu < 0 || cpu >= ncpus) {
+        return;
     }
-    return ((pulse_us + servo_quantum_us / 2) / servo_quantum_us) *
-           servo_quantum_us;
+    CPU_ZERO(&set);
+    CPU_SET((unsigned)cpu, &set);
+    if (pthread_setaffinity_np(pthread_self(), sizeof(set), &set) != 0) {
+        fprintf(stderr, "affinity cpu=%d failed errno=%d\n", cpu, errno);
+    }
+}
+
+static int servo_engine_cpu(void)
+{
+    if (ncpus < 1) {
+        ncpus = 1;
+    }
+    if (servo_cpu_base >= 0 && servo_cpu_base < ncpus) {
+        return servo_cpu_base;
+    }
+    /* Last CPU: keep 0.. for IRQs / Node / encode / BPU. */
+    return ncpus > 1 ? ncpus - 1 : 0;
 }
 
 static int64_t mono_ns(void)
@@ -220,219 +189,93 @@ static int64_t mono_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
-static struct timespec offset_from(struct timespec base, long ns)
-{
-    add_ns(&base, ns);
-    return base;
-}
-
-static int compare_servo_events(const void *left, const void *right)
-{
-    const servo_event_t *a = left;
-    const servo_event_t *b = right;
-    if (a->offset_ns < b->offset_ns) return -1;
-    if (a->offset_ns > b->offset_ns) return 1;
-    return a->level - b->level;
-}
-
-static int servo_step_toward_target(soft_channel_t *ch)
-{
-    int target;
-    int value;
-    int vel;
-    int err;
-    int desired_vel;
-    int max_vel = servo_max_vel_us;
-    int max_accel = servo_max_accel_us;
-
-    if (max_vel < 1) {
-        max_vel = 1;
-    }
-    if (max_accel < 1) {
-        max_accel = 1;
-    }
-
-    /* Hold-lock: freeze emitted pulse; ignore micro-noise on target. */
-    if (ch->hold_locked) {
-        ch->value = ch->hold_us;
-        ch->vel_us = 0;
-        ch->target = ch->hold_us;
-        return ch->hold_us;
-    }
-
-    target = ch->target;
-    value = ch->value;
-    vel = ch->vel_us;
-
-    /* Immediate release / disable. */
-    if (target <= 0) {
-        ch->value = 0;
-        ch->vel_us = 0;
-        ch->settled_frames = 0;
-        ch->hold_locked = false;
-        return 0;
-    }
-
-    /* First command: snap (no hold yet — lock only after true settle). */
-    if (value <= 0) {
-        ch->value = target;
-        ch->vel_us = 0;
-        ch->settled_frames = 0;
-        return target;
-    }
-
-    err = target - value;
-    if (err == 0) {
-        ch->vel_us = 0;
-        if (ch->settled_frames < 1000000) {
-            ch->settled_frames++;
-        }
-        if (ch->settled_frames >= servo_hold_frames) {
-            ch->hold_locked = true;
-            ch->hold_us = value;
-            ch->target = value;
-        }
-        return value;
-    }
-
-    ch->settled_frames = 0;
-
-    /* Desired velocity: close the gap, capped. */
-    desired_vel = err;
-    if (desired_vel > max_vel) {
-        desired_vel = max_vel;
-    } else if (desired_vel < -max_vel) {
-        desired_vel = -max_vel;
-    }
-
-    /* Accelerate / decelerate toward desired_vel. */
-    if (desired_vel > vel) {
-        vel += max_accel;
-        if (vel > desired_vel) {
-            vel = desired_vel;
-        }
-    } else if (desired_vel < vel) {
-        vel -= max_accel;
-        if (vel < desired_vel) {
-            vel = desired_vel;
-        }
-    }
-
-    /* Do not overshoot the target in one frame. */
-    if (err > 0 && vel > err) {
-        vel = err;
-    } else if (err < 0 && vel < err) {
-        vel = err;
-    }
-
-    value += vel;
-    if (value < 500 && target >= 500) {
-        value = 500;
-    }
-    if (value > 2500) {
-        value = 2500;
-    }
-
-    ch->value = value;
-    ch->vel_us = vel;
-    return value;
-}
-
 /*
- * Drive one servo pulse with width measured from the ACTUAL rising edge.
- * Absolute "cursor + pulse" deadlines stretch/shorten the pulse when the frame
- * wakes late — that looks like uncommanded jerks with a fixed target.
+ * Soft-PWM pulse — same pattern as softPWM.cpp:
+ * rising edge, busy-wait for width_ns, falling edge. Width is measured from
+ * after digitalWrite(HIGH), so late wakeups do not stretch the pulse.
  */
 static void emit_servo_pulse(int physical, int pulse_us)
 {
-    int64_t t0;
+    int64_t width_ns;
     int64_t tend;
     int64_t t;
-    int64_t width_ns;
-    int64_t overshoot_ns;
 
-    pulse_us = pulse_us < 500 ? 500 : pulse_us;
-    pulse_us = pulse_us > 2500 ? 2500 : pulse_us;
+    if (pulse_us < PULSE_MIN_US) {
+        pulse_us = PULSE_MIN_US;
+    }
+    if (pulse_us > PULSE_MAX_US) {
+        pulse_us = PULSE_MAX_US;
+    }
     width_ns = (int64_t)pulse_us * 1000LL;
 
     digitalWrite(physical, HIGH);
-    t0 = mono_ns();
-    tend = t0 + width_ns;
-
+    tend = mono_ns() + width_ns;
     do {
         t = mono_ns();
     } while (!stopping && t < tend);
-
     digitalWrite(physical, LOW);
-
-    overshoot_ns = mono_ns() - tend;
-    if (overshoot_ns > 100000LL) { /* >100 µs late falling edge */
-        servo_glitch_count++;
-        if ((servo_glitch_count % 25u) == 1u) {
-            fprintf(stderr,
-                    "servo pulse glitch phys=%d want=%dus overshoot=%lldus count=%u\n",
-                    physical, pulse_us, (long long)(overshoot_ns / 1000LL),
-                    servo_glitch_count);
-        }
-    }
 }
 
-static void *servo_loop(void *arg)
+/*
+ * One SCHED_FIFO engine on a dedicated CPU (softPWM.cpp extended to N pins):
+ * emit every active servo pulse sequentially, then sleep until the next 20 ms
+ * frame. Avoids N concurrent busy-waits fighting the memory bus.
+ *
+ * Idle detach: after target is unchanged for servo_idle_detach_ms, drive the
+ * pin low (limp). Stops hold-buzz; friction must keep the pose (or set
+ * VIGI_SERVO_IDLE_DETACH_MS=0 to keep continuous torque).
+ */
+static void *servo_engine_loop(void *arg)
 {
     struct timespec cycle;
+    int cpu = servo_engine_cpu();
     (void)arg;
 
     set_realtime_priority(80);
+    pin_self_to_cpu(cpu);
     mlockall(MCL_CURRENT | MCL_FUTURE);
+    servo_mlocked = true;
+    fprintf(stderr, "servo engine cpu=%d idle_detach_ms=%d\n", cpu,
+            servo_idle_detach_ms);
     clock_gettime(CLOCK_MONOTONIC, &cycle);
 
     while (!stopping) {
         soft_channel_t *servos[MAX_SOFT_CHANNELS];
-        int values[MAX_SOFT_CHANNELS];
-        int servo_count = 0;
+        int pulses[MAX_SOFT_CHANNELS];
+        int n = 0;
+        int64_t now_ns = mono_ns();
+        int64_t idle_ns =
+            servo_idle_detach_ms > 0
+                ? (int64_t)servo_idle_detach_ms * 1000000LL
+                : 0;
 
         pthread_mutex_lock(&channels_lock);
         for (int i = 0; i < soft_count; i++) {
             soft_channel_t *ch = &soft_channels[i];
             int pulse;
-            int64_t last_change;
-            int settled = 0;
             if (ch->mode != SOFT_SERVO) {
                 continue;
             }
             pthread_mutex_lock(&ch->lock);
-            pulse = servo_step_toward_target(ch);
-            last_change = ch->last_change_ns;
-            settled = (ch->target == ch->value && ch->vel_us == 0 &&
-                       ch->target > 0);
-            pthread_mutex_unlock(&ch->lock);
-            if (servo_idle_detach_ms > 0 && settled) {
-                int64_t idle_ns =
-                    (int64_t)servo_idle_detach_ms * 1000000LL;
-                if (mono_ns() - last_change >= idle_ns) {
-                    pulse = 0;
-                }
+            pulse = ch->target;
+            if (idle_ns > 0 && pulse > 0 &&
+                now_ns - ch->last_change_ns >= idle_ns) {
+                pulse = 0;
             }
-            values[servo_count] = pulse;
-            servos[servo_count++] = ch;
+            ch->value = pulse;
+            pthread_mutex_unlock(&ch->lock);
+            servos[n] = ch;
+            pulses[n] = pulse;
+            n++;
         }
         pthread_mutex_unlock(&channels_lock);
 
-        for (int i = 0; i < servo_count && !stopping; i++) {
-            int pulse_us = values[i];
-            struct timespec slot;
-
-            if (pulse_us <= 0) {
+        for (int i = 0; i < n && !stopping; i++) {
+            if (pulses[i] > 0) {
+                emit_servo_pulse(servos[i]->physical, pulses[i]);
+            } else {
                 digitalWrite(servos[i]->physical, LOW);
-                continue;
             }
-
-            if (servo_count > 1) {
-                slot = offset_from(cycle, SERVO_PERIOD_NS * i / servo_count);
-                sleep_until(&slot);
-            }
-
-            emit_servo_pulse(servos[i]->physical, pulse_us);
         }
 
         add_ns(&cycle, SERVO_PERIOD_NS);
@@ -549,12 +392,8 @@ static soft_channel_t *get_soft_channel(int bcm, soft_mode_t mode)
     ch->mode = mode;
     ch->value = 0;
     ch->target = 0;
-    ch->vel_us = 0;
-    ch->hold_us = 0;
-    ch->settled_frames = 0;
-    ch->hold_locked = false;
-    ch->period_ns = MOTOR_PERIOD_NS;
     ch->last_change_ns = mono_ns();
+    ch->period_ns = MOTOR_PERIOD_NS;
     pthread_mutex_init(&ch->lock, NULL);
     pinMode(physical, OUTPUT);
     digitalWrite(physical, LOW);
@@ -563,7 +402,8 @@ static soft_channel_t *get_soft_channel(int bcm, soft_mode_t mode)
     if (mode == SOFT_SERVO) {
         if (!servo_thread_running) {
             servo_thread_running =
-                pthread_create(&servo_thread, NULL, servo_loop, NULL) == 0;
+                pthread_create(&servo_thread, NULL, servo_engine_loop,
+                               NULL) == 0;
         }
         ch->running = servo_thread_running;
     } else {
@@ -931,9 +771,17 @@ static int set_servo(int bcm, int pulse_us)
     int channel;
     int cur_target;
 
-    pulse_us = pulse_us < 0 ? 0 : pulse_us;
-    pulse_us = pulse_us > 2500 ? 2500 : pulse_us;
-    pulse_us = quantize_servo_us(pulse_us);
+    /* 0 = release / limp; otherwise clamp to softPWM.cpp envelope. */
+    if (pulse_us < 0) {
+        pulse_us = 0;
+    } else if (pulse_us > 0) {
+        if (pulse_us < PULSE_MIN_US) {
+            pulse_us = PULSE_MIN_US;
+        }
+        if (pulse_us > PULSE_MAX_US) {
+            pulse_us = PULSE_MAX_US;
+        }
+    }
 
     if (hardware_route(bcm, &group, &channel)) {
         hardware_channel_t *hw = get_hardware(bcm);
@@ -944,34 +792,15 @@ static int set_servo(int bcm, int pulse_us)
     soft_channel_t *ch = get_soft_channel(bcm, SOFT_SERVO);
     if (!ch) return -1;
     pthread_mutex_lock(&ch->lock);
-
-    /* While hold-locked, ignore noise; only a real move unlocks. */
-    if (ch->hold_locked && pulse_us != 0) {
-        if (abs(pulse_us - ch->hold_us) < servo_hold_break_us) {
-            pthread_mutex_unlock(&ch->lock);
-            return 0;
-        }
-        ch->hold_locked = false;
-        ch->settled_frames = 0;
-        ch->vel_us = 0;
-        fprintf(stderr, "servo hold break bcm=%d hold=%d -> %d\n",
-                bcm, ch->hold_us, pulse_us);
-    }
-
     cur_target = ch->target;
-    /* Always accept pulse=0 (release). Ignore tiny stick/noise on the target. */
+    /* Drop identical / near-identical refreshes — snap, no slew/hold. */
     if (pulse_us != 0 && cur_target != 0 &&
-        abs(pulse_us - cur_target) < servo_hyst_us) {
+        abs(pulse_us - cur_target) < servo_cmd_hyst_us) {
         pthread_mutex_unlock(&ch->lock);
         return 0;
     }
     ch->target = pulse_us;
     ch->last_change_ns = mono_ns();
-    if (pulse_us == 0) {
-        ch->hold_locked = false;
-        ch->settled_frames = 0;
-        ch->vel_us = 0;
-    }
     pthread_mutex_unlock(&ch->lock);
     return 0;
 }
@@ -1143,6 +972,7 @@ static void cleanup(void)
     }
     if (servo_thread_running) {
         pthread_join(servo_thread, NULL);
+        servo_thread_running = false;
     }
     for (int i = 0; i < soft_count; i++) {
         if (soft_channels[i].running &&
@@ -1186,51 +1016,25 @@ int main(void)
         return 1;
     }
 
+    ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus < 1) {
+        ncpus = 1;
+    }
+
     hardware_env = getenv("VIGI_GPIO_HARDWARE_PWM");
     hardware_pwm_enabled =
         hardware_env != NULL && strcmp(hardware_env, "1") == 0;
 
     env = getenv("VIGI_SERVO_HYST_US");
     if (env && *env) {
-        servo_hyst_us = atoi(env);
-        if (servo_hyst_us < 0) {
-            servo_hyst_us = 0;
+        servo_cmd_hyst_us = atoi(env);
+        if (servo_cmd_hyst_us < 0) {
+            servo_cmd_hyst_us = 0;
         }
     }
-    env = getenv("VIGI_SERVO_QUANTUM_US");
+    env = getenv("VIGI_SERVO_CPU_BASE");
     if (env && *env) {
-        servo_quantum_us = atoi(env);
-        if (servo_quantum_us < 1) {
-            servo_quantum_us = 1;
-        }
-    }
-    env = getenv("VIGI_SERVO_MAX_VEL_US");
-    if (env && *env) {
-        servo_max_vel_us = atoi(env);
-        if (servo_max_vel_us < 1) {
-            servo_max_vel_us = 1;
-        }
-    }
-    env = getenv("VIGI_SERVO_MAX_ACCEL_US");
-    if (env && *env) {
-        servo_max_accel_us = atoi(env);
-        if (servo_max_accel_us < 1) {
-            servo_max_accel_us = 1;
-        }
-    }
-    env = getenv("VIGI_SERVO_HOLD_BREAK_US");
-    if (env && *env) {
-        servo_hold_break_us = atoi(env);
-        if (servo_hold_break_us < 1) {
-            servo_hold_break_us = 1;
-        }
-    }
-    env = getenv("VIGI_SERVO_HOLD_FRAMES");
-    if (env && *env) {
-        servo_hold_frames = atoi(env);
-        if (servo_hold_frames < 1) {
-            servo_hold_frames = 1;
-        }
+        servo_cpu_base = atoi(env);
     }
     env = getenv("VIGI_SERVO_IDLE_DETACH_MS");
     if (env && *env) {
@@ -1241,12 +1045,11 @@ int main(void)
     }
 
     printf("rdk-gpio-helper ready backend=wiringpi-c hardware-pwm=%s "
-           "servo hyst=%d q=%d vel=%d accel=%d hold_break=%d hold_frames=%d "
-           "busy_us=%ld idle_detach_ms=%d\n",
-           hardware_pwm_enabled ? "on" : "off", servo_hyst_us,
-           servo_quantum_us, servo_max_vel_us, servo_max_accel_us,
-           servo_hold_break_us, servo_hold_frames,
-           SERVO_BUSY_NS / 1000L, servo_idle_detach_ms);
+           "servo=softPWM-engine hz=%d pulse=%d..%d cmd_hyst=%d "
+           "ncpus=%d cpu=%d idle_detach_ms=%d\n",
+           hardware_pwm_enabled ? "on" : "off", SERVO_HZ, PULSE_MIN_US,
+           PULSE_MAX_US, servo_cmd_hyst_us, ncpus, servo_engine_cpu(),
+           servo_idle_detach_ms);
 
     if (start_gpio_sock() != 0)
         fprintf(stderr, "rdk-gpio-helper: local socket unavailable\n");

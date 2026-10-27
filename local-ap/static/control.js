@@ -432,7 +432,10 @@ window.addEventListener("blur", () => {
   syncFromKeys();
 });
 
-setInterval(async () => {
+let driveTimer = null;
+let lockTimer = null;
+
+async function postDrive() {
   tickLookSetpoints();
   try {
     await fetch("/api/drive", {
@@ -452,7 +455,44 @@ setInterval(async () => {
       }),
     });
   } catch (_) {}
-}, 40);
+}
+
+async function touchPilotLock() {
+  try {
+    await fetch("/api/pilot-lock", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+  } catch (_) {}
+}
+
+function startPilotLoops() {
+  if (!driveTimer) driveTimer = setInterval(postDrive, 40);
+  if (!lockTimer) lockTimer = setInterval(touchPilotLock, 800);
+  touchPilotLock();
+}
+
+function stopPilotLoops() {
+  if (driveTimer) {
+    clearInterval(driveTimer);
+    driveTimer = null;
+  }
+  if (lockTimer) {
+    clearInterval(lockTimer);
+    lockTimer = null;
+  }
+  fullStop();
+  // One last motors-off frame; servos keep last pose in the helper.
+  postDrive();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") stopPilotLoops();
+  else startPilotLoops();
+});
+
+startPilotLoops();
 
 $("btn-immerse").onclick = async () => {
   if (document.fullscreenElement) await exitImmersion();
