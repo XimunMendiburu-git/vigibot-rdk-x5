@@ -40,10 +40,11 @@ def named_pose_speed_limits() -> Tuple[float, float, float]:
     Defaults are clearly below manual-UI jog max_vel (~0.12) and SDK
     JointMoveOptions defaults (vel=0.4, accel=0.3).
     """
-    max_vel = max(0.01, min(0.30, _env_float("AIRBOT_HOME_MAX_VEL", 0.05)))
-    accel = max(0.01, min(1.0, _env_float("AIRBOT_HOME_ACCEL", 0.08)))
+    # Default was 0.05 rad/s (~crawl); align closer to jog caps without racing.
+    max_vel = max(0.01, min(0.30, _env_float("AIRBOT_HOME_MAX_VEL", 0.12)))
+    accel = max(0.01, min(1.0, _env_float("AIRBOT_HOME_ACCEL", 0.18)))
     # Optional explicit vel scale; else derive a conservative fraction from max_vel.
-    vel_scale = _env_float("AIRBOT_HOME_VEL_SCALE", max(0.05, min(0.25, max_vel / 0.30)))
+    vel_scale = _env_float("AIRBOT_HOME_VEL_SCALE", max(0.10, min(0.45, max_vel / 0.30)))
     vel_scale = max(0.01, min(1.0, vel_scale))
     return max_vel, vel_scale, accel
 
@@ -232,27 +233,42 @@ class AirbotArm:
         # EMERGENCY_STOPPED rejects every switch — clear before acquire.
         try:
             self._client.set_arm_emergency_stop(False)
-            time.sleep(0.4)
+            time.sleep(0.05)
         except Exception:
             pass
         try:
             self._client.clear_error()
         except Exception:
             pass
-        ok = bool(
-            self._client.acquire_control(
-                lease_ms=15_000, renew_period_s=5.0, preempt=True
-            )
-        )
+        ok = False
+        last_err = None
+        # Retry acquire: SIGKILL'd UI may hold lease briefly after /api/yield.
+        # Cap backoff — old 0.25*attempt summed to ~7s of pure sleep on sticky lease.
+        for attempt in range(1, 8):
+            try:
+                ok = bool(
+                    self._client.acquire_control(
+                        lease_ms=20_000, renew_period_s=4.0, preempt=True
+                    )
+                )
+            except Exception as exc:
+                last_err = exc
+                ok = False
+            if ok:
+                break
+            time.sleep(min(0.12 * attempt, 0.35))
         if not ok:
-            raise RuntimeError("acquire_control failed (another client holds the lease?)")
+            raise RuntimeError(
+                f"acquire_control failed after retries "
+                f"(another client holds the lease?) {last_err or ''}"
+            )
         # FSM often rejects SERVO unless we park in IDLE first.
         # Also exits gravity-compensation (freedrive) via idle → servo.
         try:
             self._client.switch_controller(
                 self._sdk.Controller.idle, timeout_ms=5_000
             )
-            time.sleep(0.55)
+            time.sleep(0.08)
         except Exception:
             pass
         sw = bool(
@@ -452,12 +468,12 @@ class AirbotArm:
         for i in range(NUM_JOINTS):
             q7[i] = min(max(q7[i], lo[i]), hi[i])
 
-        # Servo → idle → planning for slow PTP, then restore servo + jog speeds.
+        # Servo → idle → planning for PTP, then restore servo + jog speeds.
         try:
             self._client.switch_controller(
                 self._sdk.Controller.idle, timeout_ms=5_000
             )
-            time.sleep(0.35)
+            time.sleep(0.12)
         except Exception:
             pass
         if not bool(
@@ -491,7 +507,7 @@ class AirbotArm:
                 self._client.switch_controller(
                     self._sdk.Controller.idle, timeout_ms=5_000
                 )
-                time.sleep(0.30)
+                time.sleep(0.10)
             except Exception:
                 pass
             sw = bool(

@@ -1,0 +1,47 @@
+==== verify 2026-12-07T03:02:24+08:00 ====
+LISTEN 0      511          0.0.0.0:8000       0.0.0.0:*          
+LISTEN 0      5            0.0.0.0:8014       0.0.0.0:*          
+LISTEN 0      5            0.0.0.0:8012       0.0.0.0:*          
+LISTEN 0      5            0.0.0.0:8011       0.0.0.0:*          
+HTTP:
+face8000=200
+mouth8011=200
+cup8012=200
+ui8014=200
+PIDFILES:
+bridge=602711 alive=y
+mouth=602931 alive=y
+cup=602990 alive=y
+ui=600939 alive=y
+PROCS:
+599170 /opt/ros/humble/lib/rclcpp_components/component_container --ros-args -r __node:=camera_container -r __ns:=/camera
+600939 python3 -u /home/sunrise/vigibot-airbot/scripts/airbot_manual_ui.py
+602711 python3 /home/sunrise/gemini_bridge_960.py
+602879 /usr/bin/python3 /opt/ros/humble/bin/ros2 run face_landmarks_detection face_landmarks_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p model_file_name:=/opt/tros/humble/share/face_landmarks_detection/config/faceLandmark106pts.hbm -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection
+602889 /usr/bin/python3 /opt/ros/humble/bin/ros2 run mono2d_body_detection mono2d_body_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm -p model_type:=0 -p image_gap:=1
+602894 /usr/bin/python3 /opt/ros/humble/bin/ros2 launch websocket websocket.launch.py websocket_image_topic:=/image websocket_smart_topic:=/hobot_face_landmarks_detection websocket_only_show_image:=True websocket_output_fps:=8
+602898 /opt/tros/humble/lib/face_landmarks_detection/face_landmarks_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p model_file_name:=/opt/tros/humble/share/face_landmarks_detection/config/faceLandmark106pts.hbm -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection
+602930 /opt/tros/humble/lib/mono2d_body_detection/mono2d_body_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm -p model_type:=0 -p image_gap:=1
+602931 python3 /home/sunrise/mouth_open_alert.py
+602990 python3 /home/sunrise/cup_stereo_distance.py
+CUP_LOG:
+[INFO] [1796583698.991980788] [cup_stereo_distance]: cup_stereo_distance ready | sequential mouth→YOLO→depth→grasp | score_th=0.18 confirm=1 classes=['bottle', 'bowl', 'cup', 'wine glass'] seek_timeout=120s infer_every=1 freeze_face=True keep_yolo_warm=True preload_yolo=True mono=/image color=/camera/color/image_raw depth=/camera/depth/image_raw pipeline=/home/sunrise/start_gemini_cup_pipeline.sh mjpeg=:8012 arm_enable=True follow_only=False grasp_z=0.25m approach_timeout=45s
+[INFO] [1796583702.112720367] [cup_stereo_distance]: YOLO loaded /opt/hobot/model/x5/basic/yolov5s_v7_640x640_nv12.bin | bpu_cores=[0, 1] (sys core_num=1)
+BRIDGE:
+[INFO] [1796583733.450696386] [gemini_bridge_960]: STAGE bridge fps=9.8 drop=40 CAP=41.2ms PRE=11.1ms ENCODE=11.2ms TOTAL=83.0ms 960x544
+[INFO] [1796583736.465944487] [gemini_bridge_960]: STAGE bridge fps=9.9 drop=41 CAP=35.3ms PRE=10.9ms ENCODE=11.7ms TOTAL=63.5ms 960x544
+[INFO] [1796583739.497582418] [gemini_bridge_960]: STAGE bridge fps=9.9 drop=38 CAP=23.0ms PRE=9.8ms ENCODE=13.1ms TOTAL=66.8ms 960x544
+[INFO] [1796583742.548825470] [gemini_bridge_960]: STAGE bridge fps=9.9 drop=41 CAP=22.1ms PRE=6.4ms ENCODE=10.9ms TOTAL=59.8ms 960x544
+MOUTH:
+{"alert": false, "open": false, "accumulating": false, "held_s": 0.0, "hold_s": 3.0, "ratio": null, "state": "bad landmarks", "ts": 1796583744.4194772, "cup_phase": "idle", "cup_found": false, "cup_distance_m": null, "cup_distance_cm": null, "cup_xyz_m": null, "cup_message": "en attente bouche ouverte (≥3s) → YOLO → 25cm → centrage → PRISE", "cup_bbox": null, "cup_img_w": 1280, "cup_img_h": 720, "cup_mjpeg_url": ":8012/", "flux_event": 
+UI:
+{"ok": true, "status": {"connected": true, "armed": false, "freedrive": false, "dry_run": false, "host": "192.168.25.201", "port": 50071, "q": [0.06399672478437424, 0.5095290541648865, -0.1026344895362854, 0.08614391088485718, -0.11471477150917053, -0.021332262083888054, -0.6898704767227173], "tcp":
+CUP_ENV:
+FACE_KNOBS:
+/tmp/face_start_now.log:sunrise   601919  601680  9 03:00 ?        00:00:01 /usr/bin/python3 /opt/ros/humble/bin/ros2 run face_landmarks_detection face_landmarks_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p model_file_name:=/opt/tros/humble/share/face_landmarks_detection/config/faceLandmark106pts.hbm -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection
+/tmp/face_start_now.log:sunrise   601926  601875 10 03:00 ?        00:00:01 /usr/bin/python3 /opt/ros/humble/bin/ros2 run mono2d_body_detection mono2d_body_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm -p model_type:=0 -p image_gap:=1
+/tmp/face_start_now.log:sunrise   601931  601919 19 03:00 ?        00:00:02 /opt/tros/humble/lib/face_landmarks_detection/face_landmarks_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p model_file_name:=/opt/tros/humble/share/face_landmarks_detection/config/faceLandmark106pts.hbm -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection
+/tmp/face_start_now.log:sunrise   601945  601926 22 03:00 ?        00:00:02 /opt/tros/humble/lib/mono2d_body_detection/mono2d_body_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm -p model_type:=0 -p image_gap:=1
+/tmp/face_start_now.log: 601945 22.7 mono2d_body_det /opt/tros/humble/lib/mono2d_body_detection/mono2d_body_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm -p model_type:=0 -p image_gap:=1
+/tmp/face_start_now.log: 601931 19.5 face_landmarks_ /opt/tros/humble/lib/face_landmarks_detection/face_landmarks_detection --ros-args --log-level warn -p is_shared_mem_sub:=1 -p is_sync_mode:=0 -p dump_render_img:=0 -p model_file_name:=/opt/tros/humble/share/face_landmarks_detection/config/faceLandmark106pts.hbm -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection
+==== verify done ====

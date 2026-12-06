@@ -28,11 +28,11 @@ Mouth indices used:
 
 Ratio = (0.6*inner_h + 0.4*outer_h) / mouth_width.
 Env tunables:
-  MOUTH_OPEN_THRESH   default 0.28   (assert open when ratio >= — sensitive)
-  MOUTH_CLOSE_THRESH  default 0.16   (hysteresis close when ratio <=)
-  MOUTH_OPEN_CONFIRM_N default 3     (consecutive above-open frames before open)
-  MOUTH_HOLD_S        default 3.0    (valid open seconds before alert — gaps do not count)
-  MOUTH_GAP_GRACE_S   default 0.40   (brief gap without resetting; timer paused)
+  MOUTH_OPEN_THRESH   default 0.22   (assert open when ratio >= — soft / slight opens)
+  MOUTH_CLOSE_THRESH  default 0.14   (hysteresis close when ratio <=)
+  MOUTH_OPEN_CONFIRM_N default 1     (good open samples before bout starts)
+  MOUTH_HOLD_S        default 0.0    (wall-clock open seconds before alert; 0 = first open sample)
+  MOUTH_GAP_GRACE_S   default 0.60   (tolerate brief missing/bad/closed; clock keeps running)
   MOUTH_HANDOFF_MAX_S default 180    (only if cup never starts; ignored while YOLO busy)
   MOUTH_FLUX_TRACE    default /tmp/yolo_flux_trace.log
   MOUTH_TOPIC_IN      default /hobot_face_landmarks_detection
@@ -76,7 +76,9 @@ _STATUS: dict[str, Any] = {
     "open": False,
     "accumulating": False,
     "held_s": 0.0,
-    "hold_s": 3.0,
+    "held_wall_s": 0.0,
+    "hold_s": 0.0,
+    "gaps_tolerated": 0,
     "ratio": None,
     "state": "starting",
     "ts": time.time(),
@@ -417,7 +419,7 @@ OVERLAY_JS = r"""
         restarting = false;
         btnRestart.disabled = false;
         btnRestart.textContent = "Relancer";
-        restartHint.textContent = "Prêt — bouche ≥3s pour un nouveau cycle";
+        restartHint.textContent = "Prêt — bouche ouverte → lancement immédiat";
         render(s);
       })
       .catch(function () {
@@ -521,7 +523,7 @@ OVERLAY_JS = r"""
       return s.cup_message || "Centrage image (2D) — puis prise";
     }
     if (s.cup_phase === "grasp") {
-      return s.cup_message || "PRISE — ouvrir → +19 cm → fermer → +5 cm → −19 cm";
+      return s.cup_message || "PRISE — ouvrir → +29 cm → fermer → +5 cm → −29 cm";
     }
     if (s.cup_phase === "seeking") {
       return "Recherche gobelet… " + (s.cup_message || "");
@@ -534,7 +536,7 @@ OVERLAY_JS = r"""
     var isOpen = !!s.open;
     var ratioTxt = s.ratio != null ? Number(s.ratio).toFixed(3) : "—";
     var held = Number(s.held_s) || 0;
-    var hold = Number(s.hold_s) || 3;
+    var hold = (s.hold_s != null && !isNaN(Number(s.hold_s))) ? Number(s.hold_s) : 0;
     var cup = cupLine(s);
     drawCupBox(s);
 
@@ -579,7 +581,7 @@ OVERLAY_JS = r"""
     } else if (s.cup_phase === "grasp") {
       el.className = "detected";
       logo.textContent = "PRISE";
-      sub.textContent = cup || (s.cup_message || "ouvrir → +19cm → fermer → +5cm → −19cm");
+      sub.textContent = cup || (s.cup_message || "ouvrir → +39cm → fermer → +5cm → −39cm");
       meta.textContent = s.cup_message || "";
     } else if (s.cup_phase === "found" || hasDist) {
       el.className = "detected";
@@ -601,7 +603,7 @@ OVERLAY_JS = r"""
     } else {
       el.className = "undetected";
       logo.textContent = "BOUCHE FERMÉE";
-      sub.textContent = cup || "En attente d'ouverture ≥3s";
+      sub.textContent = cup || "En attente d'ouverture (déclenchement immédiat)";
       var kill = s.flux_kill_reason || s.cup_message || "";
       if (kill && String(kill).indexOf("FLUX YOLO TUE") === 0) {
         sub.textContent = kill;
@@ -781,9 +783,9 @@ def start_http_server(port: int) -> ThreadingHTTPServer | None:
 class MouthOpenAlert(Node):
     def __init__(self) -> None:
         super().__init__("mouth_open_alert")
-        self.open_thresh = _env_float("MOUTH_OPEN_THRESH", 0.28)
-        self.close_thresh = _env_float("MOUTH_CLOSE_THRESH", 0.16)
-        self.hold_s = _env_float("MOUTH_HOLD_S", 3.0)
+        self.open_thresh = _env_float("MOUTH_OPEN_THRESH", 0.22)
+        self.close_thresh = _env_float("MOUTH_CLOSE_THRESH", 0.14)
+        self.hold_s = _env_float("MOUTH_HOLD_S", 0.0)
         topic_in = os.environ.get("MOUTH_TOPIC_IN", "/hobot_face_landmarks_detection")
         topic_alert = os.environ.get("MOUTH_TOPIC_ALERT", "/mouth_open_alert")
         topic_state = os.environ.get("MOUTH_TOPIC_STATE", "/mouth_open_state")
@@ -818,15 +820,21 @@ class MouthOpenAlert(Node):
         self.last_ratio: float | None = None
         self.last_good_t: float | None = None
         self.last_log_t = 0.0
-        # Brief gap without reset — but hold timer does NOT advance during gaps.
-        self.gap_grace_s = _env_float("MOUTH_GAP_GRACE_S", 0.40)
-        # Require a few consecutive above-threshold frames before asserting open.
-        self.open_confirm_n = max(1, _env_int("MOUTH_OPEN_CONFIRM_N", 3))
+        # Brief missing/bad/closed dropouts: clock keeps running; sustained > grace resets.
+        self.gap_grace_s = _env_float("MOUTH_GAP_GRACE_S", 0.60)
+        # One good open sample starts the bout (wall clock + grace handle glitches).
+        self.open_confirm_n = max(1, _env_int("MOUTH_OPEN_CONFIRM_N", 1))
         self._open_confirm = 0
         self._ratio_hist: list[float] = []
-        # Only time with a valid on-screen face + open mouth counts toward 3s.
+        # Wall-clock open bout: held_wall_s = now - bout_t0 while bout is live.
+        self._bout_t0: float | None = None
+        self._last_open_evidence_t: float | None = None
+        self._gaps_tolerated = 0
         self._open_held_s = 0.0
-        self._last_open_tick: float | None = None
+        # Analysis-rate stats (does not affect hold timing).
+        self._an_n = 0
+        self._an_good = 0
+        self._an_t0 = time.monotonic()
         self._httpd = start_http_server(self.http_port)
 
         self.pub_alert = self.create_publisher(Bool, topic_alert, 10)
@@ -835,12 +843,14 @@ class MouthOpenAlert(Node):
         # Merge cup-seek distance into HTTP /status for the Face Landmarks overlay.
         self.create_timer(0.25, self._merge_cup_status)
         self.create_timer(0.5, self._tick_handoff)
+        # Advance / check wall-clock hold even between sparse landmark callbacks.
+        self.create_timer(0.1, self._tick_hold)
 
         self.get_logger().info(
             f"mouth_open_alert ready | in={topic_in} alert={topic_alert} "
             f"open>={self.open_thresh} close<={self.close_thresh} "
-            f"confirm={self.open_confirm_n} hold>{self.hold_s}s "
-            f"http=:{self.http_port} "
+            f"confirm={self.open_confirm_n} hold_wall>={self.hold_s:.1f}s "
+            f"gap_grace={self.gap_grace_s:.2f}s http=:{self.http_port} "
             f"indices outer L/R={IDX_OUTER_L}/{IDX_OUTER_R} "
             f"outer U/L={IDX_OUTER_UP}/{IDX_OUTER_LO} "
             f"inner U/L={IDX_INNER_UP}/{IDX_INNER_LO}"
@@ -976,7 +986,11 @@ class MouthOpenAlert(Node):
             "open": bool(is_open),
             "accumulating": accumulating,
             "held_s": float(held),
+            "held_wall_s": float(held),
             "hold_s": float(self.hold_s),
+            "open_thresh": float(self.open_thresh),
+            "close_thresh": float(self.close_thresh),
+            "gaps_tolerated": int(self._gaps_tolerated),
             "ratio": None if self.last_ratio is None else float(self.last_ratio),
             "state": state,
         }
@@ -1010,27 +1024,47 @@ class MouthOpenAlert(Node):
         except Exception:
             return None
 
+    def _held_wall(self, now: float) -> float:
+        """Pure wall-clock seconds since open bout started."""
+        if self._bout_t0 is None:
+            return 0.0
+        return max(0.0, now - self._bout_t0)
+
+    def _start_bout(self, now: float) -> None:
+        self.is_open = True
+        self.open_since = now
+        self._bout_t0 = now
+        self._last_open_evidence_t = now
+        self._gaps_tolerated = 0
+        self._open_held_s = 0.0
+        self._open_confirm = 0
+
     def _enter_handoff(self, ratio: float, held: float) -> None:
         """ALERT fired → stop mouth timing, keep trigger for cup YOLO."""
         self.alert_latched = True
         self.handed_off = True
         self._handoff_since = time.monotonic()
         self._saw_cup_busy = False
-        self._last_open_tick = None
+        self._bout_t0 = None
+        self._last_open_evidence_t = None
         self._write_flag(ratio, held)
         self._trace_flux(
             "HANDOFF_START",
             reason="mouth_open_hold",
+            held_wall_s=held,
             held_s=held,
+            gaps_tolerated=self._gaps_tolerated,
             ratio=ratio,
         )
         self._log(
-            f"HANDOFF → cup YOLO (mouth open >={self.hold_s:.1f}s "
-            f"held={held:.2f}s ratio={ratio:.3f}) — mouth detect paused"
+            f"ALERT trigger held_wall_s={held:.2f} >= {self.hold_s:.1f}s "
+            f"gaps_tolerated={self._gaps_tolerated} ratio={ratio:.3f} "
+            f"— HANDOFF cup YOLO (mouth detect paused)"
         )
         self._publish(
             True,
-            f"HANDOFF cup YOLO held={held:.2f}s ratio={ratio:.3f}",
+            f"HANDOFF cup YOLO held_wall_s={held:.2f} gaps={self._gaps_tolerated} "
+            f"ratio={ratio:.3f}",
             held=held,
             open_=True,
         )
@@ -1053,7 +1087,9 @@ class MouthOpenAlert(Node):
         self.open_since = None
         self._open_confirm = 0
         self._open_held_s = 0.0
-        self._last_open_tick = None
+        self._bout_t0 = None
+        self._last_open_evidence_t = None
+        self._gaps_tolerated = 0
         self._ratio_hist.clear()
         self._clear_flag()
         self._publish(False, f"resume after {reason}", held=0.0, open_=False)
@@ -1107,119 +1143,203 @@ class MouthOpenAlert(Node):
             )
             self._end_handoff(f"timeout_{self.handoff_max_s:.0f}s")
 
+    def _maybe_trigger(self, now: float, ratio: float | None) -> bool:
+        """If wall hold reached target, fire handoff. Returns True if triggered."""
+        held = self._held_wall(now)
+        self._open_held_s = held
+        if held < self.hold_s:
+            return False
+        r = 0.0 if ratio is None else float(ratio)
+        if self.last_ratio is None and ratio is None:
+            # Still fire — cup only needs the alert edge / flag.
+            r = 0.0
+        elif ratio is None and self.last_ratio is not None:
+            r = float(self.last_ratio)
+        self._enter_handoff(r, held)
+        return True
+
+    def _tick_hold(self) -> None:
+        """Wall-clock hold advances even when landmark callbacks are sparse."""
+        if self.handed_off or self.alert_latched:
+            return
+        if self._bout_t0 is None or self._last_open_evidence_t is None:
+            return
+        now = time.monotonic()
+        gap = now - self._last_open_evidence_t
+        if gap > self.gap_grace_s:
+            self._reset(f"grace_expired gap={gap:.2f}s", now)
+            return
+        if self._maybe_trigger(now, self.last_ratio):
+            return
+        held = self._open_held_s
+        if now - self.last_log_t > 1.0:
+            self.last_log_t = now
+            self._publish(
+                False,
+                f"open held_wall_s={held:.2f}/{self.hold_s:.1f} "
+                f"gaps_tolerated={self._gaps_tolerated} "
+                f"ratio={self.last_ratio or 0:.3f}",
+                held=held,
+                open_=True,
+            )
+            self.get_logger().info(
+                f"open accumulating held_wall_s={held:.2f} "
+                f"gaps_tolerated={self._gaps_tolerated} "
+                f"ratio={self.last_ratio or 0:.3f}"
+            )
+
     def _on_msg(self, msg: PerceptionTargets) -> None:
         now = time.monotonic()
         # After ALERT: mouth process is paused — cup owns the scenario.
         if self.handed_off or self.alert_latched:
             return
 
+        self._an_n += 1
         pts = self._extract_kps(msg)
         if pts is None:
-            self._handle_gap("no landmarks", now)
+            self._log_analysis_fps(now)
+            self._handle_dropout("no landmarks", now)
             return
 
         raw = mouth_ratio(pts)
         if raw is None:
-            self._handle_gap("bad landmarks", now)
+            self._log_analysis_fps(now)
+            self._handle_dropout("bad landmarks", now)
             return
 
+        self._an_good += 1
+        self._log_analysis_fps(now)
         self.last_good_t = now
         ratio = self._smooth_ratio(raw)
         self.last_ratio = ratio
 
-        # Hysteresis for open/closed (+ confirm debounce). No face ⇒ no open.
+        # Hysteresis for open/closed (+ optional confirm). No face ⇒ no open.
         if not self.is_open:
             if ratio >= self.open_thresh:
                 self._open_confirm += 1
             else:
                 self._open_confirm = 0
             if self._open_confirm >= self.open_confirm_n:
-                self.is_open = True
-                self.open_since = now
-                self._open_held_s = 0.0
-                self._last_open_tick = now
-                self._open_confirm = 0
-        elif self.is_open and ratio <= self.close_thresh:
-            self.is_open = False
-            self.open_since = None
-            self._open_confirm = 0
-            self._open_held_s = 0.0
-            self._last_open_tick = None
-            self._ratio_hist.clear()
-            self._publish(False, f"closed ratio={ratio:.3f}", held=0.0, open_=False)
-            return
-
-        if not self.is_open:
-            self._open_held_s = 0.0
-            self._last_open_tick = None
-            if now - self.last_log_t > 2.0:
-                self.last_log_t = now
-                self._publish(False, f"closed ratio={ratio:.3f}", held=0.0, open_=False)
+                self._start_bout(now)
+                self._log(
+                    f"open bout start ratio={ratio:.3f} "
+                    f"hold_wall target={self.hold_s:.1f}s"
+                )
             else:
-                self.pub_alert.publish(Bool(data=False))
-                self.pub_state.publish(String(data=f"closed ratio={ratio:.3f}"))
-                _set_status(
-                    alert=False,
-                    open=False,
-                    accumulating=False,
-                    held_s=0.0,
-                    hold_s=self.hold_s,
-                    ratio=float(ratio),
-                    state=f"closed ratio={ratio:.3f}",
-                )
+                if now - self.last_log_t > 2.0:
+                    self.last_log_t = now
+                    self._publish(
+                        False, f"closed ratio={ratio:.3f}", held=0.0, open_=False
+                    )
+                else:
+                    self.pub_alert.publish(Bool(data=False))
+                    self.pub_state.publish(String(data=f"closed ratio={ratio:.3f}"))
+                    _set_status(
+                        alert=False,
+                        open=False,
+                        accumulating=False,
+                        held_s=0.0,
+                        held_wall_s=0.0,
+                        gaps_tolerated=0,
+                        hold_s=self.hold_s,
+                        ratio=float(ratio),
+                        state=f"closed ratio={ratio:.3f}",
+                    )
+                return
+        elif ratio <= self.close_thresh:
+            # Brief closed flicker: keep wall clock; sustained closed resets via grace.
+            self._handle_dropout("closed", now)
             return
 
-        # Advance hold ONLY on valid open frames (wall-clock gaps do not count).
-        if self._last_open_tick is not None:
-            dt = max(0.0, min(0.5, now - self._last_open_tick))
-            self._open_held_s += dt
-        self._last_open_tick = now
+        # Fresh open evidence — refresh grace anchor; wall clock from bout_t0.
+        self._last_open_evidence_t = now
+        if self._maybe_trigger(now, ratio):
+            return
         held = self._open_held_s
-
-        if held >= self.hold_s:
-            self._enter_handoff(ratio, held)
-        else:
-            self._publish(
-                False,
-                f"open held={held:.2f}s/{self.hold_s:.1f}s ratio={ratio:.3f}",
-                held=held,
+        self._publish(
+            False,
+            f"open held_wall_s={held:.2f}/{self.hold_s:.1f} "
+            f"gaps_tolerated={self._gaps_tolerated} ratio={ratio:.3f}",
+            held=held,
+            open_=True,
+        )
+        if now - self.last_log_t > 1.0:
+            self.last_log_t = now
+            self.get_logger().info(
+                f"open accumulating held_wall_s={held:.2f} "
+                f"gaps_tolerated={self._gaps_tolerated} ratio={ratio:.3f}"
             )
-            if now - self.last_log_t > 1.0:
-                self.last_log_t = now
-                self.get_logger().info(
-                    f"open accumulating held={held:.2f}s ratio={ratio:.3f}"
-                )
 
-    def _handle_gap(self, reason: str, now: float) -> None:
-        """No valid face/kps: pause hold timer; reset after grace (no fake open)."""
+    def _log_analysis_fps(self, now: float) -> None:
+        """Periodic STAGE line for mouth analysis rate (hold logic unchanged)."""
+        dt = now - self._an_t0
+        if dt < 3.0:
+            return
+        fps = self._an_n / dt if dt > 0 else 0.0
+        good_fps = self._an_good / dt if dt > 0 else 0.0
+        self.get_logger().info(
+            f"STAGE mouth analysis fps={fps:.1f} good_fps={good_fps:.1f} "
+            f"n={self._an_n} good={self._an_good} hold_wall_s={self.hold_s} "
+            f"gap_grace={self.gap_grace_s:.2f}"
+        )
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(
+                    f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+                    f"STAGE mouth analysis fps={fps:.1f} good_fps={good_fps:.1f} "
+                    f"n={self._an_n} good={self._an_good} "
+                    f"hold_wall_s={self.hold_s}\n"
+                )
+        except OSError:
+            pass
+        self._an_n = 0
+        self._an_good = 0
+        self._an_t0 = now
+
+    def _handle_dropout(self, reason: str, now: float) -> None:
+        """Missing/bad/closed while in an open bout: keep wall clock during grace."""
         if self.handed_off or self.alert_latched:
             return
-        # Pause accumulation — do not credit time without a face on screen.
-        self._last_open_tick = None
-        if self.is_open and self.last_good_t is not None:
-            if (now - self.last_good_t) <= self.gap_grace_s:
-                self._publish(
-                    False,
-                    f"gap({reason}) held={self._open_held_s:.2f}s "
-                    f"ratio={self.last_ratio or 0:.3f}",
-                    held=self._open_held_s,
-                    open_=True,
-                )
+        if self._bout_t0 is None or self._last_open_evidence_t is None:
+            self._reset(reason, now)
+            return
+        gap = now - self._last_open_evidence_t
+        if gap <= self.gap_grace_s:
+            self._gaps_tolerated += 1
+            if self._maybe_trigger(now, self.last_ratio):
                 return
-        self._reset(reason, now)
+            held = self._open_held_s
+            self._publish(
+                False,
+                f"gap({reason}) held_wall_s={held:.2f} "
+                f"gaps_tolerated={self._gaps_tolerated} "
+                f"ratio={self.last_ratio or 0:.3f}",
+                held=held,
+                open_=True,
+            )
+            return
+        self._reset(f"{reason} grace_expired gap={gap:.2f}s", now)
 
     def _reset(self, reason: str, now: float) -> None:
         # Never clear a latched handoff on landmark gaps — that killed YOLO before.
         if self.handed_off or self.alert_latched:
             return
+        prev_held = self._open_held_s
+        gaps = self._gaps_tolerated
         self.is_open = False
         self.open_since = None
         self._open_confirm = 0
         self._open_held_s = 0.0
-        self._last_open_tick = None
+        self._bout_t0 = None
+        self._last_open_evidence_t = None
+        self._gaps_tolerated = 0
         self._ratio_hist.clear()
-        if now - self.last_log_t > 2.0:
+        if now - self.last_log_t > 1.5:
             self.last_log_t = now
+            self._log(
+                f"hold reset ({reason}) was held_wall_s={prev_held:.2f} "
+                f"gaps_tolerated={gaps}"
+            )
             self._publish(False, reason, held=0.0, open_=False)
         else:
             self.pub_alert.publish(Bool(data=False))
@@ -1229,6 +1349,8 @@ class MouthOpenAlert(Node):
                 open=False,
                 accumulating=False,
                 held_s=0.0,
+                held_wall_s=0.0,
+                gaps_tolerated=0,
                 hold_s=self.hold_s,
                 ratio=self.last_ratio,
                 state=reason,

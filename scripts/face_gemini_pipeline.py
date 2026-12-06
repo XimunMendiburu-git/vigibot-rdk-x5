@@ -69,6 +69,18 @@ class FaceGeminiPipeline(Node):
         self.output_names = self.model.output_names[self.model_name]
         self.input_shapes = self.model.input_shapes[self.model_name]
         self.output_quants = self.model.output_quants[self.model_name]
+        # Prefer dual BPU task affinity when runtime accepts it (cup YOLO style).
+        raw_cores = os.environ.get("FACE_BPU_CORES", os.environ.get("CUP_BPU_CORES", "0,1"))
+        try:
+            cores = [int(x) for x in raw_cores.split(",") if x.strip() != ""]
+            if cores:
+                self.model.set_scheduling_params(
+                    bpu_cores={self.model_name: cores},
+                    priority={self.model_name: 0},
+                )
+                self.get_logger().info(f"YOLO face ROI bpu_cores={cores}")
+        except Exception as e:
+            self.get_logger().warn(f"bpu_cores set skipped: {e}")
         self.input_H = self.input_shapes[self.input_names[0]][2]
         self.input_W = self.input_shapes[self.input_names[0]][3]
         self.resize_type = 0

@@ -58,7 +58,7 @@ PHASE_STEREO = "stereo_ranging"
 PHASE_FOUND = "found"
 PHASE_APPROACH = "approach"  # APPROACH_TO_25CM
 PHASE_CENTER = "center"  # CENTER_IN_IMAGE (2D only)
-PHASE_GRASP = "grasp"  # OPEN→ADVANCE_19→CLOSE→LIFT_5→RETREAT_19→DONE
+PHASE_GRASP = "grasp"  # OPEN→ADVANCE(adapt)→CLOSE→LIFT_5→RETREAT→DONE
 PHASE_ERROR = "error"
 
 # Scripts dir on PYTHONPATH for `import airbot`.
@@ -813,6 +813,7 @@ class CupStereoDistance(Node):
 
         self._lock = threading.Lock()
         self._phase = PHASE_IDLE
+        self._phase_t0 = time.monotonic()
         self._seek_since: Optional[float] = None
         self._stereo_since: Optional[float] = None
         self._mono_bgr: Optional[np.ndarray] = None
@@ -833,7 +834,8 @@ class CupStereoDistance(Node):
         self._flux_kill_reason: Optional[str] = None
         self._httpd = _start_mjpeg(self.mjpeg_port)
         # Decode Orbbec color at most this rate (idle MJPEG was eating the CPU).
-        self._left_max_hz = _env_float("CUP_LEFT_MAX_HZ", 8.0)
+        # 4Hz is enough for IDLE preview; raise via CUP_LEFT_MAX_HZ when seeking.
+        self._left_max_hz = _env_float("CUP_LEFT_MAX_HZ", 4.0)
         self.flux_trace = os.environ.get(
             "MOUTH_FLUX_TRACE", "/tmp/yolo_flux_trace.log"
         )
@@ -904,14 +906,28 @@ class CupStereoDistance(Node):
         self.create_subscription(
             CameraInfo, topic_info, self._on_info, 10, callback_group=self._cg_sensor
         )
+        # Fast flag poll so mouth→YOLO does not wait up to 0.5s on the file path.
         self.create_timer(
-            0.5, self._tick_watch_flag, callback_group=self._cg_logic
+            0.1, self._tick_watch_flag, callback_group=self._cg_logic
         )
         self.create_timer(0.12, self._tick_infer, callback_group=self._cg_logic)
-        # Gemini preview only at boot — NEVER preload YOLO (BPU exclusivity).
+        # Keep YOLO bin warm across cycles (reload was the main post-alert delay).
+        self.keep_yolo_warm = _env_bool("CUP_KEEP_YOLO_WARM", True)
+        self.preload_yolo = _env_bool(
+            "CUP_PRELOAD_YOLO", self.keep_yolo_warm or (not self.require_mouth)
+        )
+        # Gemini preview at boot (USB) — does not steal CSI / Face.
         if self.start_gemini_at_boot and self.auto_start_stereo:
             threading.Thread(target=self._ensure_stereo, daemon=True).start()
-        if not self.require_mouth:
+        if self.preload_yolo:
+            self._log(
+                "preload YOLO warm "
+                f"(keep={int(self.keep_yolo_warm)} require_mouth={int(self.require_mouth)})"
+            )
+            threading.Thread(
+                target=self._ensure_yolo, daemon=True, name="yolo-preload"
+            ).start()
+        elif not self.require_mouth:
             self._log("CUP_REQUIRE_MOUTH=0 → YOLO+Gemini depth sans alerte bouche")
             threading.Thread(target=self._ensure_yolo, daemon=True).start()
 
@@ -928,6 +944,12 @@ class CupStereoDistance(Node):
         self._alert_armed = True
         # After idle, ignore stale mouth flag briefly (mouth clears it async).
         self._idle_cooldown_until = 0.0
+        # Post-alert latency: alert → YOLO ready / armed / first infer / first jog.
+        self._latency_t0: Optional[float] = None
+        self._latency_logged_ready = False
+        self._latency_logged_infer = False
+        self._latency_logged_armed = False
+        self._latency_logged_jog = False
 
         # AIRBOT P7 eye-in-hand approach + grasp (optional; DRY_RUN by default).
         self.arm_enable = _env_bool("AIRBOT_ENABLE", True)
@@ -936,8 +958,11 @@ class CupStereoDistance(Node):
         self.arm_follow_2d = _env_bool("AIRBOT_FOLLOW_2D", True)
         self.arm_follow_only = _env_bool("AIRBOT_FOLLOW_ONLY", False)
         self.grasp_z_m = _env_float("AIRBOT_GRASP_Z_M", 0.25)
-        self.grasp_z_tol = _env_float("AIRBOT_GRASP_Z_TOL_M", 0.025)
+        # Wider band (~±6 cm) so we enter CENTER/PRISE without dithering at 29–31 cm.
+        self.grasp_z_tol = _env_float("AIRBOT_GRASP_Z_TOL_M", 0.06)
         self.grasp_xy_tol = _env_float("AIRBOT_GRASP_XY_TOL_M", 0.025)
+        # Approach/center wall-clock — independent of YOLO seek_timeout (120s).
+        self.approach_timeout_s = _env_float("AIRBOT_APPROACH_TIMEOUT_S", 45.0)
         self.estop_flag = os.environ.get("AIRBOT_ESTOP_FLAG", "/tmp/airbot_estop.flag")
         self._arm = None
         self._servo = None
@@ -946,6 +971,8 @@ class CupStereoDistance(Node):
         self._approach_since: Optional[float] = None
         self._arm_lock = threading.Lock()
         self._competitors_cleared = False
+        self._prime_arm_started = False
+        self._last_arm_try_ts = 0.0
         # FOV lock: stop jogs when YOLO loses the bottle; abort grasp mid-push.
         self.lost_hold_frames = max(
             1, int(_env_float("AIRBOT_LOST_HOLD_FRAMES", 3))
@@ -961,9 +988,9 @@ class CupStereoDistance(Node):
         self._last_cup_seen_mono: Optional[float] = None
 
         idle_msg = (
-            "en attente bouche ouverte (≥3s) → YOLO → approche 25cm → centrage → PRISE"
+            "en attente bouche ouverte (immédiat) → YOLO → approche 25cm → centrage → PRISE"
             if not self.arm_follow_only
-            else "en attente bouche ouverte (≥3s) → YOLO gobelet → suivi (sans prise)"
+            else "en attente bouche ouverte (immédiat) → YOLO gobelet → suivi (sans prise)"
         )
         self._write_status(
             phase=PHASE_IDLE,
@@ -976,14 +1003,46 @@ class CupStereoDistance(Node):
             f"score_th={self.score_th} confirm={self.cup_confirm_n} "
             f"classes={sorted(self.want_names)} seek_timeout={self.seek_timeout_s:.0f}s "
             f"infer_every={self.infer_every} freeze_face={self.freeze_face} "
+            f"keep_yolo_warm={self.keep_yolo_warm} preload_yolo={self.preload_yolo} "
             f"mono={topic_mono} color={topic_left} depth={topic_depth} "
             f"pipeline={self.pipeline_script} mjpeg=:{self.mjpeg_port} "
             f"arm_enable={self.arm_enable} follow_only={self.arm_follow_only} "
-            f"grasp_z={self.grasp_z_m:.2f}m"
+            f"grasp_z={self.grasp_z_m:.2f}m "
+            f"approach_timeout={self.approach_timeout_s:.0f}s"
         )
 
     def _log(self, msg: str) -> None:
         self.get_logger().info(msg)
+
+    def _latency_ms(self) -> Optional[float]:
+        if self._latency_t0 is None:
+            return None
+        return (time.monotonic() - self._latency_t0) * 1000.0
+
+    def _log_latency(self, mark: str) -> None:
+        ms = self._latency_ms()
+        if ms is None:
+            return
+        self._log(f"LATENCY alert→{mark}={ms:.0f}ms ({ms/1000.0:.2f}s)")
+        self._trace_flux("LATENCY", mark=mark, ms=round(ms, 1), s=round(ms / 1000.0, 3))
+
+    def _log_phase_latency(self, phase_from: str, phase_to: str) -> None:
+        """Wall-clock spent in phase_from before entering phase_to."""
+        now = time.monotonic()
+        t0 = getattr(self, "_phase_t0", None)
+        dur_ms = (now - t0) * 1000.0 if t0 is not None else 0.0
+        self._phase_t0 = now
+        self._log(
+            f"PHASE_LATENCY {phase_from}→{phase_to} duration_ms={dur_ms:.0f} "
+            f"({dur_ms/1000.0:.2f}s)"
+        )
+        self._trace_flux(
+            "PHASE_LATENCY",
+            phase_from=phase_from,
+            phase_to=phase_to,
+            duration_ms=round(dur_ms, 1),
+            duration_s=round(dur_ms / 1000.0, 3),
+        )
 
     def _mark_cup_seen(self) -> None:
         self._miss_frames = 0
@@ -1041,9 +1100,9 @@ class CupStereoDistance(Node):
         ih: Optional[float] = None,
     ) -> None:
         """APPROACH_TO_25CM: coupled 2D+depth until Z≈25 cm, then CENTER."""
-        if self._servo is None or self._arm is None:
-            return
         if self._arm_estopped():
+            return
+        if not self._ensure_armed_for_jog() or self._servo is None or self._arm is None:
             return
         with self._lock:
             if self._phase not in (PHASE_APPROACH,):
@@ -1058,6 +1117,12 @@ class CupStereoDistance(Node):
             iw=iw,
             ih=ih,
         )
+        if not self._latency_logged_jog:
+            self._latency_logged_jog = True
+            self._log_latency("first_jog")
+            ms = self._latency_ms()
+            if ms is not None:
+                self._log(f"LATENCY alert→first_jog={ms/1000.0:.2f}s (target <3s)")
         self._write_status(
             phase=PHASE_APPROACH,
             message=st.message,
@@ -1075,8 +1140,6 @@ class CupStereoDistance(Node):
         """2D visual follow / CENTER_IN_IMAGE from bbox center (no Z approach)."""
         if not self.arm_follow_2d:
             return
-        if not self._ensure_arm() or self._servo is None or self._arm is None:
-            return
         if self._arm_estopped():
             return
         with self._lock:
@@ -1091,16 +1154,17 @@ class CupStereoDistance(Node):
                 return
             # Without depth we may still 2D-follow during approach, but grasp
             # centering only runs in PHASE_CENTER (after Z≈25 cm from stereo).
+            entered_approach = False
+            prev_ph = ph
             if ph in (PHASE_YOLO, PHASE_STEREO, PHASE_FOUND):
                 self._phase = PHASE_APPROACH
                 if self._approach_since is None:
                     self._approach_since = time.monotonic()
                 ph = PHASE_APPROACH
-        try:
-            if not self._arm._armed:
-                self._arm.arm()
-        except Exception as exc:
-            self.get_logger().warn(f"arm() for 2d follow failed: {exc}")
+                entered_approach = True
+        if entered_approach:
+            self._log_phase_latency(prev_ph, PHASE_APPROACH)
+        if not self._ensure_armed_for_jog() or self._servo is None or self._arm is None:
             return
         x0, y0, x1, y1 = cup["xyxy"]
         uc = 0.5 * (x0 + x1)
@@ -1110,6 +1174,12 @@ class CupStereoDistance(Node):
         st = self._servo.step_image(
             uc, vc, float(iw), float(ih), report_ready=report_ready
         )
+        if not self._latency_logged_jog:
+            self._latency_logged_jog = True
+            self._log_latency("first_jog")
+            ms = self._latency_ms()
+            if ms is not None:
+                self._log(f"LATENCY alert→first_jog={ms/1000.0:.2f}s (target <3s)")
         self._write_status(
             phase=ph,
             message=(
@@ -1127,16 +1197,48 @@ class CupStereoDistance(Node):
         if st.ready and report_ready:
             self._enter_grasp()
 
+    @staticmethod
+    def _post_json(url: str, body: Optional[dict] = None, timeout_s: float = 0.5) -> bool:
+        """Best-effort POST (used to ask competitors to drop the arm lease)."""
+        try:
+            import urllib.request
+
+            data = json.dumps(body if body is not None else {}).encode("utf-8")
+            req = urllib.request.Request(
+                url, data=data, method="POST", headers={"Content-Type": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return 200 <= int(getattr(resp, "status", 200)) < 300
+        except Exception:
+            return False
+
+    def _yield_arm_competitors(self) -> None:
+        """Ask live HTTP clients to release the gRPC lease before we SIGKILL."""
+        # Manual UI — critical: SIGKILL alone left the lease stuck ~1–2 min.
+        if self._post_json("http://127.0.0.1:8014/api/yield", {}, 0.5):
+            self._log("arm lease: POST :8014/api/yield OK")
+        else:
+            self._log("arm lease: POST :8014/api/yield skipped/fail (will kill)")
+        # Teleop holds lease when armed — disarm before kill.
+        if self._post_json(
+            "http://127.0.0.1:8015/api/arm", {"armed": False}, 0.4
+        ):
+            self._log("arm lease: POST :8015/api/arm armed=false OK")
+
     def _release_arm_competitors(self) -> None:
         """Stop mouth-tube / teleop / manual UI so cup grab owns the AIRBOT lease.
 
         Manual UI (:8014) holds the gRPC controller; preempt is denied for
         default clients, so we must stop it. Restarted on return to idle.
         Does NOT touch the ESTOP flag (that would abort our own grasp).
+
+        Always POST /api/yield first so the lease is released cleanly —
+        SIGKILL alone left AcquireControl stuck for ~1–2 minutes.
         """
         if self._competitors_cleared:
             return
         self._competitors_cleared = True
+        self._yield_arm_competitors()
         # Prefer pidfile kills so we don't match our own SSH/shell cmdline.
         for pidfile in (
             "/tmp/airbot_manual_ui.pid",
@@ -1185,9 +1287,69 @@ class CupStereoDistance(Node):
                     os.remove(path)
             except OSError:
                 pass
-        # Give P7 a moment to drop the dead client's lease.
-        time.sleep(0.8)
+        # Brief pause so P7 drops the yielded client's lease (was 0.8s / 0.15s).
+        time.sleep(0.05)
         self._log("arm lease: stopped manual_ui/mouth_tube/teleop (will restore UI on idle)")
+
+    def _prime_arm_async(self) -> None:
+        """Background: yield competitors + arm() ASAP after mouth alert (~1s).
+
+        Must NOT wait for YOLO / FOV / home — first jog latency is dominated by
+        a stuck lease if we only arm later in the approach phase.
+        """
+        if not self.arm_enable:
+            return
+        if self._prime_arm_started:
+            return
+        self._prime_arm_started = True
+
+        def _run() -> None:
+            try:
+                self._log("LATENCY prime_arm: start (yield+connect+arm)")
+                self._release_arm_competitors()
+                if not self._ensure_arm() or self._arm is None:
+                    self._log("LATENCY prime_arm: ensure_arm failed")
+                    return
+                if not bool(getattr(self._arm, "_armed", False)):
+                    self._arm.arm()
+                if not self._latency_logged_armed:
+                    self._latency_logged_armed = True
+                    self._log_latency("armed")
+                self._log("LATENCY prime_arm: armed ok")
+            except Exception as exc:
+                self.get_logger().warn(f"LATENCY prime_arm failed: {exc}")
+
+        threading.Thread(target=_run, daemon=True, name="prime-arm").start()
+
+    def _ensure_armed_for_jog(self) -> bool:
+        """Ensure driver exists + servo armed; retry ~1 Hz until first_jog."""
+        if not self._ensure_arm() or self._arm is None:
+            return False
+        if bool(getattr(self._arm, "_armed", False)):
+            if not self._latency_logged_armed:
+                self._latency_logged_armed = True
+                self._log_latency("armed")
+            return True
+        now = time.monotonic()
+        # Was 1.0s — left approach idle a full second between lease retries.
+        if (now - self._last_arm_try_ts) < 0.25:
+            return False
+        self._last_arm_try_ts = now
+        try:
+            self._arm.arm()
+            if not self._latency_logged_armed:
+                self._latency_logged_armed = True
+                self._log_latency("armed")
+            return True
+        except Exception as exc:
+            self.get_logger().warn(f"re-arm for jog failed: {exc}")
+            # Force another yield+kill cycle — lease may still be stuck.
+            self._competitors_cleared = False
+            try:
+                self._release_arm_competitors()
+            except Exception:
+                pass
+            return False
 
     def _restore_manual_ui(self) -> None:
         """Bring back :8014 after grab cycle (best-effort)."""
@@ -1274,7 +1436,7 @@ class CupStereoDistance(Node):
                             self._log(
                                 f"AIRBOT connect try {attempt}/3 failed: {exc}"
                             )
-                            time.sleep(0.5)
+                            time.sleep(0.2)
                     if last_exc is not None or arm is None:
                         self._log(
                             f"AIRBOT unreachable after retries — DRY_RUN ({last_exc})"
@@ -1310,13 +1472,16 @@ class CupStereoDistance(Node):
         with self._lock:
             if self._phase in (PHASE_APPROACH, PHASE_CENTER, PHASE_GRASP):
                 return
+            prev = self._phase
             self._phase = PHASE_APPROACH
             self._approach_since = time.monotonic()
             self._grasp_started = False
+        self._log_phase_latency(prev, PHASE_APPROACH)
         self._miss_frames = 0
         self._lost_reversed = False
         self._grasp_visual_lost = False
         self._grasp_need_visual = False
+        # Already primed on mouth alert — don't re-yield/kill UI lease path.
         if not self._ensure_arm() or self._servo is None or self._arm is None:
             self._write_status(
                 phase=PHASE_APPROACH,
@@ -1325,38 +1490,13 @@ class CupStereoDistance(Node):
             )
             return
         self._servo.reset()
-        try:
-            if not self._arm._armed:
-                self._arm.arm()
-        except Exception as exc:
-            self.get_logger().warn(f"arm() failed: {exc} — retry after lease release")
-            self._competitors_cleared = False
-            self._release_arm_competitors()
-            try:
-                # Fresh client after lease steal.
-                try:
-                    self._arm.close()
-                except Exception:
-                    pass
-                self._arm = None
-                self._servo = None
-                self._grasp_seq = None
-                if not self._ensure_arm() or self._arm is None:
-                    self._write_status(
-                        phase=PHASE_APPROACH,
-                        message="approche: lease AIRBOT indisponible",
-                        cup_found=True,
-                    )
-                    return
-                self._arm.arm()
-            except Exception as exc2:
-                self.get_logger().warn(f"arm() retry failed: {exc2}")
-                self._write_status(
-                    phase=PHASE_APPROACH,
-                    message=f"approche: arm() fail ({exc2})",
-                    cup_found=True,
-                )
-                return
+        if not self._ensure_armed_for_jog():
+            # Keep approaching visually; servo loop will re-arm ~1 Hz.
+            self._write_status(
+                phase=PHASE_APPROACH,
+                message="approche: arm() en cours (lease)…",
+                cup_found=True,
+            )
         next_msg = (
             "APPROCHE → 25 cm puis CENTRAGE image puis PRISE (vitesse réduite)"
             if not self.arm_follow_only
@@ -1374,9 +1514,11 @@ class CupStereoDistance(Node):
         with self._lock:
             if self._phase in (PHASE_CENTER, PHASE_GRASP):
                 return
+            prev = self._phase
             self._phase = PHASE_CENTER
             if self._approach_since is None:
                 self._approach_since = time.monotonic()
+        self._log_phase_latency(prev, PHASE_CENTER)
         if self._servo is not None:
             self._servo.reset_center()
         self._write_status(
@@ -1390,24 +1532,52 @@ class CupStereoDistance(Node):
         with self._lock:
             if self._phase == PHASE_GRASP:
                 return
+            prev = self._phase
             self._phase = PHASE_GRASP
             self._grasp_started = True
+            range_m = self._last_distance.get("z_m") or self._last_distance.get(
+                "distance_m"
+            )
+        self._log_phase_latency(prev, PHASE_GRASP)
+        self._grasp_range_m = (
+            float(range_m) if range_m is not None else None
+        )
+        push_est = None
+        try:
+            if self._grasp_seq is not None:
+                push_est = self._grasp_seq.adaptive_push_m(self._grasp_range_m)
+        except Exception:
+            push_est = None
         self._grasp_visual_lost = False
         self._grasp_need_visual = True
         self._miss_frames = 0
+        if self._grasp_range_m is not None and push_est is not None:
+            delta_cm = (self._grasp_range_m - self.grasp_z_m) * 100.0
+            msg = (
+                f"PRISE adaptive — Z={self._grasp_range_m*100:.0f}cm "
+                f"(Δ{delta_cm:+.0f} vs {self.grasp_z_m*100:.0f}) → "
+                f"avance {push_est*100:.0f}cm"
+            )
+        else:
+            msg = "PRISE — ouvrir → avance adaptive → fermer → +5 cm ↑ → retrait"
         self._write_status(
             phase=PHASE_GRASP,
-            message="PRISE — ouvrir → +19 cm → fermer → +5 cm ↑ → −19 cm",
+            message=msg,
             cup_found=True,
             grasp_step="GRASP_OPEN",
         )
-        self._log("enter grasp sequence OPEN→ADVANCE_19→CLOSE→LIFT_5→RETREAT_19")
+        self._log(
+            f"enter grasp sequence adaptive range_m={self._grasp_range_m} "
+            f"push_est={push_est}"
+        )
         threading.Thread(target=self._run_grasp_thread, daemon=True, name="grasp").start()
 
     def _run_grasp_thread(self) -> None:
         if self._grasp_seq is None:
             self._enter_idle("grasp_no_arm")
             return
+
+        range_m = getattr(self, "_grasp_range_m", None)
 
         def abort() -> bool:
             # Abort mid-push if YOLO loses the bottle while visual lock is required.
@@ -1417,14 +1587,37 @@ class CupStereoDistance(Node):
 
         def on_step(name: str) -> None:
             # After CLOSE the bottle may leave FOV intentionally (lift/retreat).
-            if name in ("CLOSE", "LIFT_5", "RETREAT_19", "DONE"):
+            if name in ("CLOSE", "LIFT_5", "RETREAT", "RETREAT_39", "DONE"):
                 self._grasp_need_visual = False
+            push_cm = None
+            try:
+                push_cm = self._grasp_seq.adaptive_push_m(range_m) * 100.0
+            except Exception:
+                push_cm = None
             fr = {
                 "GRASP_OPEN": "PRISE — ouverture pince",
-                "ADVANCE_19": "PRISE — avance +19 cm (axe caméra)",
+                "ADVANCE": (
+                    f"PRISE — avance +{push_cm:.0f} cm (adaptive)"
+                    if push_cm is not None
+                    else "PRISE — avance (adaptive)"
+                ),
+                "ADVANCE_39": (
+                    f"PRISE — avance +{push_cm:.0f} cm (adaptive)"
+                    if push_cm is not None
+                    else "PRISE — avance (adaptive)"
+                ),
                 "CLOSE": "PRISE — fermeture pince",
                 "LIFT_5": "PRISE — montée +5 cm",
-                "RETREAT_19": "PRISE — retrait −19 cm",
+                "RETREAT": (
+                    f"PRISE — retrait −{push_cm:.0f} cm"
+                    if push_cm is not None
+                    else "PRISE — retrait"
+                ),
+                "RETREAT_39": (
+                    f"PRISE — retrait −{push_cm:.0f} cm"
+                    if push_cm is not None
+                    else "PRISE — retrait"
+                ),
                 "DONE": "PRISE — terminée",
             }.get(name, f"PRISE — {name}")
             if self._grasp_visual_lost and self._grasp_need_visual:
@@ -1436,7 +1629,12 @@ class CupStereoDistance(Node):
                 grasp_step=name,
             )
 
-        result = self._grasp_seq.run(abort=abort, log=self._log, on_step=on_step)
+        result = self._grasp_seq.run(
+            abort=abort,
+            log=self._log,
+            on_step=on_step,
+            range_m=range_m,
+        )
         self._log(f"grasp result: {result.message}")
         try:
             if self._arm is not None:
@@ -1683,7 +1881,7 @@ class CupStereoDistance(Node):
         )
 
     def _enter_idle(self, reason: str) -> None:
-        """Stop cup YOLO and free BPU — face pipeline may resume."""
+        """Return to mouth-wait; optionally keep YOLO warm for next alert."""
         with self._lock:
             was = self._phase
             self._phase = PHASE_IDLE
@@ -1701,9 +1899,20 @@ class CupStereoDistance(Node):
             self._lost_reversed = False
             self._grasp_visual_lost = False
             self._grasp_need_visual = False
-            with self._yolo_lock:
-                yolo = self._yolo
-                self._yolo = None
+            self._latency_t0 = None
+            self._latency_logged_ready = False
+            self._latency_logged_infer = False
+            self._latency_logged_armed = False
+            self._latency_logged_jog = False
+            self._prime_arm_started = False
+            self._last_arm_try_ts = 0.0
+            yolo = None
+            if not self.keep_yolo_warm:
+                with self._yolo_lock:
+                    yolo = self._yolo
+                    self._yolo = None
+        if was != PHASE_IDLE:
+            self._log_phase_latency(was, PHASE_IDLE)
         if yolo is not None:
             try:
                 del yolo
@@ -1717,28 +1926,30 @@ class CupStereoDistance(Node):
         except OSError:
             pass
         self._alert_armed = False
-        self._idle_cooldown_until = time.monotonic() + 3.0
+        # Short cooldown only — was 3.0s and delayed re-arm after a cycle.
+        self._idle_cooldown_until = time.monotonic() + 0.4
         if was in (PHASE_APPROACH, PHASE_CENTER, PHASE_GRASP) and self._arm is not None:
+            # Disarm + release lease for UI, but KEEP gRPC connection so the next
+            # cycle skips connect retries (often 2–5s of post-alert dead time).
             try:
                 self._arm.disarm()
             except Exception:
                 pass
-            try:
-                self._arm.close()
-            except Exception:
-                pass
-            self._arm = None
-            self._servo = None
-            self._grasp_seq = None
         if was != PHASE_IDLE:
             self._flux_kill_reason = reason
+            warm_note = (
+                "YOLO kept warm for next mouth alert"
+                if self.keep_yolo_warm
+                else "YOLO unloaded; Face stack may resume"
+            )
             self._trace_flux(
                 "YOLO_FLUX_KILLED",
                 reason=reason,
                 was_phase=was,
-                note="enter_idle stops YOLO model and resumes Face stack",
+                note=warm_note,
+                keep_yolo_warm=self.keep_yolo_warm,
             )
-            self._log(f"IDLE ({reason}) — cup YOLO stopped, BPU free for face")
+            self._log(f"IDLE ({reason}) — {warm_note}")
             self._resume_face_bpu()
             # Hand lease back to manual UI for jog/ESTOP.
             self._competitors_cleared = False
@@ -1746,12 +1957,12 @@ class CupStereoDistance(Node):
                 target=self._restore_manual_ui, daemon=True, name="restore-ui"
             ).start()
         kill_msg = (
-            f"FLUX YOLO TUE: {reason}"
+            f"cycle done: {reason}" + (" (YOLO chaud)" if self.keep_yolo_warm else "")
             if was != PHASE_IDLE
             else (
-                "en attente bouche ouverte (≥3s) → YOLO → 25cm → centrage → PRISE"
+                "en attente bouche ouverte (immédiat) → YOLO → 25cm → centrage → PRISE"
                 if not self.arm_follow_only
-                else "en attente bouche ouverte (≥3s) → YOLO gobelet → suivi"
+                else "en attente bouche ouverte (immédiat) → YOLO gobelet → suivi"
             )
         )
         self._write_status(
@@ -1773,6 +1984,7 @@ class CupStereoDistance(Node):
                 PHASE_GRASP,
             ):
                 return
+            prev = self._phase
             self._phase = PHASE_YOLO
             self._seek_since = time.monotonic()
             self._stereo_since = None
@@ -1784,21 +1996,33 @@ class CupStereoDistance(Node):
             self._infer_busy = False
             self._mono_bgr = None
             # Keep latest Gemini color for seek fallback; don't clear _left_bgr.
+            self._latency_t0 = time.monotonic()
+            self._latency_logged_ready = False
+            self._latency_logged_infer = False
+            self._latency_logged_armed = False
+            self._latency_logged_jog = False
+            self._prime_arm_started = False
+            self._last_arm_try_ts = 0.0
+        self._log_phase_latency(prev, PHASE_YOLO)
         self._flux_kill_reason = None
-        self._competitors_cleared = False
-        # Free AIRBOT lease before approach/grasp.
-        self._release_arm_competitors()
-        # Pause face BPU models while cup YOLO owns the accelerator.
+        # Arm lease ASAP in background — do NOT wait for YOLO/FOV/home.
+        self._prime_arm_async()
         self._set_active_flag(True)
+        # Face pause is optional (CUP_FREEZE_FACE); never restart Orbbec on alert.
         self._pause_face_bpu()
+        warm = False
+        with self._yolo_lock:
+            warm = self._yolo is not None
         self._trace_flux(
             "YOLO_FLUX_START",
             reason=reason,
-            note="Face+bridge paused; Gemini USB kept for YOLO; grab armed",
+            yolo_warm=warm,
+            note="infer ASAP; arm lease primed async; Gemini kept up",
         )
         grab_note = "→ PRISE" if not self.arm_follow_only else "→ suivi"
         self._log(
-            f"YOLO seek start ({reason}) — face paused, stereo deferred until cup {grab_note}"
+            f"YOLO seek start ({reason}) warm={int(warm)} "
+            f"face_freeze={int(self.freeze_face)} {grab_note}"
         )
         self._write_status(
             phase=PHASE_YOLO,
@@ -1811,27 +2035,37 @@ class CupStereoDistance(Node):
         with self._lock:
             preview = None if self._left_bgr is None else self._left_bgr.copy()
         if preview is not None:
-            self._publish_mjpeg(preview, [], "YOLO — chargement modèle…")
+            tip = "YOLO chaud — inférence…" if warm else "YOLO — chargement modèle…"
+            self._publish_mjpeg(preview, [], tip)
         if self.force_demo:
             self._publish_demo_distance("CUP_FORCE_DEMO=1")
             return
-        # Load YOLO immediately, then kick a first detect on Gemini color.
-        threading.Thread(target=self._load_yolo_and_kick, daemon=True).start()
+        # Infer immediately (warm path skips bin reload).
+        threading.Thread(
+            target=self._load_yolo_and_kick, daemon=True, name="yolo-kick"
+        ).start()
 
     def _load_yolo_and_kick(self) -> None:
         self._yolo_loading = True
         self._mark_infer_busy()
-        self._write_status(
-            phase=PHASE_YOLO,
-            message="chargement YOLO cup…",
-            cup_found=False,
-            mjpeg_url=f":{self.mjpeg_port}/",
-        )
+        already = False
+        with self._yolo_lock:
+            already = self._yolo is not None
+        if not already:
+            self._write_status(
+                phase=PHASE_YOLO,
+                message="chargement YOLO cup…",
+                cup_found=False,
+                mjpeg_url=f":{self.mjpeg_port}/",
+            )
         try:
             ok = self._ensure_yolo()
             self._yolo_loading = False
             if not ok:
                 return
+            if not self._latency_logged_ready:
+                self._latency_logged_ready = True
+                self._log_latency("yolo_ready")
             with self._lock:
                 left = None if self._left_bgr is None else self._left_bgr.copy()
                 mono = None if self._mono_bgr is None else self._mono_bgr.copy()
@@ -1854,6 +2088,9 @@ class CupStereoDistance(Node):
             except Exception as e:
                 self.get_logger().error(f"YOLO first detect failed: {e}")
                 return
+            if not self._latency_logged_infer:
+                self._latency_logged_infer = True
+                self._log_latency("first_yolo_frame")
             self._last_dets = dets
             cup = self._pick_cup(dets)
             names = ", ".join(
@@ -1894,9 +2131,10 @@ class CupStereoDistance(Node):
         with self._lock:
             if self._phase == PHASE_STEREO:
                 return
-            # Follow-only: keep APPROACH so 2D visual servoing is not interrupted
-            # while the optional depth pipeline boots.
-            if self.arm_follow_only and self._phase == PHASE_APPROACH:
+            prev = self._phase
+            # Never demote an active motion phase back to stereo_ranging —
+            # old path did approach→stereo→found→approach (+1–2 s dead handoff).
+            if self._phase in (PHASE_APPROACH, PHASE_CENTER, PHASE_GRASP):
                 if self._stereo_since is None:
                     self._stereo_since = time.monotonic()
                 if self._found_since is None:
@@ -1904,7 +2142,7 @@ class CupStereoDistance(Node):
                 self._cup_lost_since = None
                 self._last_cup = cup
                 self._infer_busy = False
-                keep_approach = True
+                keep_motion = True
             else:
                 self._phase = PHASE_STEREO
                 self._stereo_since = time.monotonic()
@@ -1913,15 +2151,19 @@ class CupStereoDistance(Node):
                 # Keep latest color/depth — clearing them freezes MJPEG until next pair.
                 self._last_cup = cup
                 self._infer_busy = False
-                keep_approach = False
+                keep_motion = False
+        if not keep_motion:
+            self._log_phase_latency(prev, PHASE_STEREO)
         # Cup YOLO still on BPU — keep face paused.
         self._set_active_flag(True)
         x0, y0, x1, y1 = cup["xyxy"]
+        with self._lock:
+            status_phase = self._phase
         self._write_status(
-            phase=PHASE_APPROACH if keep_approach else PHASE_STEREO,
+            phase=status_phase,
             message=(
-                "FOLLOW 2D + profondeur Orbbec…"
-                if keep_approach
+                "FOLLOW/APPROCHE + profondeur Orbbec…"
+                if keep_motion
                 else "gobelet vu → Orbbec Gemini 335 (profondeur)"
             ),
             cup_found=True,
@@ -2044,7 +2286,8 @@ class CupStereoDistance(Node):
             with self._lock:
                 t0 = self._approach_since
                 cup_lost_since = self._cup_lost_since
-            if t0 is not None and (now - t0) >= max(30.0, self.seek_timeout_s):
+            # Cap approach/center independently of YOLO seek_timeout (was max(30,120)=120).
+            if t0 is not None and (now - t0) >= self.approach_timeout_s:
                 self._enter_idle(
                     "approach_timeout" if phase == PHASE_APPROACH else "center_timeout"
                 )
@@ -2120,15 +2363,28 @@ class CupStereoDistance(Node):
             self._depth_msg = msg
 
     def _pick_cup(self, dets: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-        cups = [
-            d
-            for d in dets
-            if d["name"].lower() in self.want_names or d["cls"] in self.want_cls_ids
-        ]
+        """Pick closest cup/bottle: largest bbox area (w*h) among allowed classes."""
+        cups: list[dict[str, Any]] = []
+        for d in dets:
+            if not (
+                d["name"].lower() in self.want_names or d["cls"] in self.want_cls_ids
+            ):
+                continue
+            if float(d.get("score", 0.0)) < self.score_th:
+                continue
+            x0, y0, x1, y1 = d["xyxy"]
+            area = max(0.0, float(x1) - float(x0)) * max(0.0, float(y1) - float(y0))
+            cups.append({**d, "_area": area})
         if not cups:
             return None
-        cups.sort(key=lambda d: d["score"], reverse=True)
-        return cups[0]
+        # Closest ≈ biggest surface in the image.
+        best = max(cups, key=lambda d: d["_area"])
+        area = float(best.pop("_area"))
+        self.get_logger().info(
+            f"YOLO pick closest: name={best['name']} score={best['score']:.3f} "
+            f"area={area:.0f}px² (n={len(cups)})"
+        )
+        return best
 
     def _finish_distance(self, cup: dict[str, Any], bgr: np.ndarray, depth: Image) -> None:
         x0, y0, x1, y1 = cup["xyxy"]
@@ -2279,7 +2535,7 @@ class CupStereoDistance(Node):
                 if self._frame_i % 15 == 0:
                     self._write_status(
                         phase=PHASE_IDLE,
-                        message="en attente bouche ouverte (≥3s) → YOLO → 25cm → centrage → PRISE",
+                        message="en attente bouche ouverte (immédiat) → YOLO → 25cm → centrage → PRISE",
                         cup_found=False,
                         img_w=left.shape[1],
                         img_h=left.shape[0],
@@ -2582,6 +2838,9 @@ class CupStereoDistance(Node):
                 if self._phase != PHASE_YOLO:
                     return
             self._last_dets = dets
+            if not self._latency_logged_infer:
+                self._latency_logged_infer = True
+                self._log_latency("first_yolo_frame")
             cup = self._pick_cup(dets)
             names = ", ".join(
                 f"{d['name']}:{d['score']:.2f}" for d in dets[:5]
@@ -2728,7 +2987,8 @@ def main() -> None:
     rclpy.init()
     node = CupStereoDistance()
     # Multi-threaded: Orbbec callbacks must not starve YOLO timers.
-    executor = MultiThreadedExecutor(num_threads=6)
+    # 4 threads: sensor + logic groups; 6 burned idle CPU under Orbbec flood.
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     try:
         executor.spin()

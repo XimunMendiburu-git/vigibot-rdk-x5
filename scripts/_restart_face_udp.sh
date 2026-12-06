@@ -51,12 +51,14 @@ nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   FASTRTPS_DEFAULT_PROFILES_FILE=/tmp/fastdds_udp_orbbec.xml \
   RMW_FASTRTPS_USE_QOS_FROM_XML=1 \
   FACE_BRIDGE_FPS=5 FACE_JPEG_QUALITY=45 \
+  FACE_COLOR_COMPRESSED=0 \
   python3 /home/sunrise/gemini_bridge_960.py >/tmp/gemini_bridge_960.log 2>&1 &
 echo $! >/tmp/gemini_bridge_960.pid
 sleep 2
 tail -5 /tmp/gemini_bridge_960.log
 
-echo "=== hobot_codec jpeg→hbmem ==="
+FACE_CODEC_FPS="${FACE_CODEC_FPS:-30}"
+echo "=== hobot_codec jpeg→hbmem input_framerate=${FACE_CODEC_FPS} ==="
 cd "$RUN"
 nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   FASTRTPS_DEFAULT_PROFILES_FILE=/tmp/fastdds_udp_orbbec.xml \
@@ -65,7 +67,7 @@ nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   codec_in_mode:=ros codec_out_mode:=shared_mem \
   codec_in_format:=jpeg codec_out_format:=nv12 \
   codec_sub_topic:=/image codec_pub_topic:=/hbmem_img \
-  codec_input_framerate:=5 \
+  codec_input_framerate:="$FACE_CODEC_FPS" \
   >/tmp/face_codec.log 2>&1 &
 echo $! >/tmp/hobot_codec_decode.pid
 sleep 3
@@ -73,12 +75,15 @@ sleep 3
 MODEL_LM=/opt/tros/humble/share/face_landmarks_detection/config/faceLandmark106pts.hbm
 rm -f /tmp/face_bpu_pause.flag
 
-echo "=== mono2d ==="
+FACE_IS_SYNC_MODE=1
+echo "=== mono2d (sync=${FACE_IS_SYNC_MODE}, task_num=2) ==="
 nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   FASTRTPS_DEFAULT_PROFILES_FILE=/tmp/fastdds_udp_orbbec.xml \
   RMW_FASTRTPS_USE_QOS_FROM_XML=1 \
   ros2 run mono2d_body_detection mono2d_body_detection --ros-args --log-level warn \
   -p is_shared_mem_sub:=1 \
+  -p is_sync_mode:="$FACE_IS_SYNC_MODE" \
+  -p dump_render_img:=0 \
   -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection \
   -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm \
   -p model_type:=0 -p image_gap:=1 \
@@ -86,12 +91,14 @@ nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
 echo $! >/tmp/mono2d_body.pid
 sleep 4
 
-echo "=== face landmarks ==="
+echo "=== face landmarks (sync=${FACE_IS_SYNC_MODE}, task_num=4) ==="
 nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   FASTRTPS_DEFAULT_PROFILES_FILE=/tmp/fastdds_udp_orbbec.xml \
   RMW_FASTRTPS_USE_QOS_FROM_XML=1 \
   ros2 run face_landmarks_detection face_landmarks_detection --ros-args --log-level warn \
   -p is_shared_mem_sub:=1 \
+  -p is_sync_mode:="$FACE_IS_SYNC_MODE" \
+  -p dump_render_img:=0 \
   -p model_file_name:="$MODEL_LM" \
   -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection \
   -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection \

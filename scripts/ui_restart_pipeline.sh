@@ -14,11 +14,13 @@ MY_PGID=$(ps -o pgid= -p "$MY_PID" 2>/dev/null | tr -d ' ')
 sleep 1
 
 # Serialize overlapping Relancer clicks (idempotent).
+# Note: children must not inherit FD 9 or the lock sticks forever after Relancer exits.
 exec 9>/tmp/ui_restart_pipeline.lock
 if ! flock -n 9; then
   echo "another Relancer already running — exit"
   exit 0
 fi
+# Close-on-exec for bash builtins is limited; unlock explicitly before long-lived spawns.
 
 kill_pidfile() {
   local f="$1"
@@ -198,6 +200,7 @@ export FASTRTPS_DEFAULT_PROFILES_FILE="$UDP_CFG"
 export RMW_FASTRTPS_USE_QOS_FROM_XML=1
 
 : >/tmp/cup_stereo_pipeline.lock
+# 9>&- : do not inherit Relancer flock FD (or lock sticks after script exits).
 nohup bash -c '
   source /opt/ros/humble/setup.bash
   source /home/sunrise/ros2_ws/install/setup.bash
@@ -210,7 +213,7 @@ nohup bash -c '
     enable_color:=true enable_depth:=true enable_ir:=false \
     enable_point_cloud:=false enable_colored_point_cloud:=false \
     log_level:=warn
-' >/tmp/cup_stereo_pipeline.log 2>&1 &
+' 9>&- >/tmp/cup_stereo_pipeline.log 2>&1 &
 echo "orbbec_launcher=$!"
 
 COLOR_OK=0
@@ -232,31 +235,45 @@ echo "=== [4] start Face Gemini stack (NEVER MIPI / never start_face_landmarks.s
 export FASTRTPS_DEFAULT_PROFILES_FILE="$UDP_CFG"
 export RMW_FASTRTPS_USE_QOS_FROM_XML=1
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-bash /home/sunrise/start_face_landmarks_gemini.sh
+# Clear poisoned FACE_* inherited from FPS experiments / old relancer (sync=0…).
+export FACE_BRIDGE_FPS=5
+export FACE_JPEG_QUALITY=45
+export FACE_COLOR_COMPRESSED=0
+export FACE_IS_SYNC_MODE=1
+bash /home/sunrise/start_face_landmarks_gemini.sh 9>&-
 sleep 5
 
 if [ -x /home/sunrise/inject_mouth_overlay.sh ]; then
-  echo sunrise | sudo -S bash /home/sunrise/inject_mouth_overlay.sh 2>/dev/null || \
-    bash /home/sunrise/inject_mouth_overlay.sh 2>/dev/null || true
+  echo sunrise | sudo -S bash /home/sunrise/inject_mouth_overlay.sh 9>&- 2>/dev/null || \
+    bash /home/sunrise/inject_mouth_overlay.sh 9>&- 2>/dev/null || true
 fi
 
-echo "=== [5] ensure manual UI :8014 ==="
-if ! curl -sS --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:8014/api/status | grep -qE '200|401|403'; then
-  echo "restarting airbot_manual_ui :8014"
-  export AIRBOT_UI_CLIENT="rdk-x5-manual-ui-$$"
-  export AIRBOT_FORCE_LIVE="${AIRBOT_FORCE_LIVE:-1}"
-  export AIRBOT_DRY_RUN="${AIRBOT_DRY_RUN:-0}"
-  export AIRBOT_CAM_MODE="${AIRBOT_CAM_MODE:-tcp}"
-  export AIRBOT_CAM_PRESET="${AIRBOT_CAM_PRESET:-gemini_wrist_v1}"
-  if [ -x /home/sunrise/start_airbot_manual_ui.sh ]; then
-    bash /home/sunrise/start_airbot_manual_ui.sh
-  fi
+echo "=== [5] start cup seek (was missing — Relancer used to leave :8012 dead) ==="
+if [ -x /home/sunrise/start_cup_seek.sh ]; then
+  bash /home/sunrise/start_cup_seek.sh 9>&- || echo "WARN: start_cup_seek failed"
   sleep 2
 else
-  echo ":8014 already up"
+  echo "WARN: missing /home/sunrise/start_cup_seek.sh"
 fi
 
-echo "=== [6] verify ==="
+echo "=== [6] ensure manual UI :8014 ==="
+# Always (re)start UI so Relancer restores Guide main + Relancer button even if
+# a previous cup cycle killed :8014, or a stale UI holds a bad lease.
+export AIRBOT_UI_CLIENT="rdk-x5-manual-ui-$$"
+export AIRBOT_FORCE_LIVE="${AIRBOT_FORCE_LIVE:-1}"
+export AIRBOT_DRY_RUN="${AIRBOT_DRY_RUN:-0}"
+export AIRBOT_CAM_MODE="${AIRBOT_CAM_MODE:-tcp}"
+export AIRBOT_CAM_PRESET="${AIRBOT_CAM_PRESET:-gemini_wrist_v1}"
+if [ -x /home/sunrise/start_airbot_manual_ui.sh ]; then
+  bash /home/sunrise/start_airbot_manual_ui.sh 9>&-
+  sleep 2
+fi
+if [ -x /home/sunrise/inject_manual_control_overlay.sh ]; then
+  echo sunrise | sudo -S bash /home/sunrise/inject_manual_control_overlay.sh 9>&- 2>/dev/null || \
+    bash /home/sunrise/inject_manual_control_overlay.sh 9>&- 2>/dev/null || true
+fi
+
+echo "=== [7] verify ==="
 echo "usb0 (must stay up): $(ip -br addr show usb0 2>/dev/null || echo missing)"
 ss -ltn | grep -E ':8000|:8011|:8012|:8014' || true
 echo "--- procs ---"
@@ -271,4 +288,7 @@ curl -sS --max-time 2 http://127.0.0.1:8011/status || echo "status not up yet"
 echo
 curl -sS --max-time 2 -o /dev/null -w 'face:%{http_code}\n' http://127.0.0.1:8000/TogetheROS/ || true
 curl -sS --max-time 2 -o /dev/null -w 'ui8014:%{http_code}\n' http://127.0.0.1:8014/ || true
+# Drop flock so a later Relancer is not blocked by leftover holders.
+flock -u 9 2>/dev/null || true
+exec 9>&- 2>/dev/null || true
 echo "==== $(date -Iseconds) UI restart done ===="

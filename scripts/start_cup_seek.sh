@@ -14,17 +14,14 @@ if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   exit 0
 fi
 
-# Single AIRBOT lease: stop mouth-tube / teleop / manual UI (do NOT touch ESTOP).
-# Manual UI is restored when cup returns to idle after grab.
-if [[ -f /tmp/airbot_manual_ui.pid ]]; then
-  kill "$(cat /tmp/airbot_manual_ui.pid)" 2>/dev/null || true
-fi
-pkill -f 'airbot_manual_ui.py' 2>/dev/null || true
+# Free competing motion clients (do NOT touch ESTOP, do NOT kill manual UI).
+# :8014 stays up so Guide main / Cup start buttons keep working; cup_stereo_distance
+# stops manual UI only when it actually needs the arm lease (approach/grasp),
+# then restores it on return to idle.
 pkill -f 'mouth_approach_ptp.py' 2>/dev/null || true
 pkill -f 'ee_teleop_bridge.py' 2>/dev/null || true
-fuser -k 8014/tcp 2>/dev/null || true
-rm -f /tmp/mouth_approach_ptp.pid /tmp/airbot_manual_ui.active /tmp/airbot_manual_ui.pid 2>/dev/null || true
-sleep 0.5
+rm -f /tmp/mouth_approach_ptp.pid /tmp/ee_teleop.pid 2>/dev/null || true
+sleep 0.3
 
 set +u
 # shellcheck disable=SC1091
@@ -39,7 +36,11 @@ export ORBBEC_WS
 export CUP_STEREO_SCRIPT="$STEREO_SCRIPT"
 # Depth starts ONLY after YOLO sees a cup (see cup_stereo_distance.py).
 export CUP_AUTO_START_STEREO="${CUP_AUTO_START_STEREO:-1}"
-export CUP_FREEZE_FACE="${CUP_FREEZE_FACE:-0}"
+# Must freeze face BPU during YOLO/grasp (1 BPU core on X5).
+export CUP_FREEZE_FACE="${CUP_FREEZE_FACE:-1}"
+# Keep YOLO bin loaded while waiting for mouth — avoids multi-second reload on alert.
+export CUP_KEEP_YOLO_WARM="${CUP_KEEP_YOLO_WARM:-1}"
+export CUP_PRELOAD_YOLO="${CUP_PRELOAD_YOLO:-1}"
 export CUP_CLASS_NAMES="${CUP_CLASS_NAMES:-cup,bottle}"
 export CUP_SCORE_TH="${CUP_SCORE_TH:-0.18}"
 export CUP_CONFIRM_N="${CUP_CONFIRM_N:-1}"
@@ -51,6 +52,8 @@ export CUP_LEFT_IMAGE_TOPIC="${CUP_LEFT_IMAGE_TOPIC:-/camera/color/image_raw}"
 export CUP_DEPTH_TOPIC="${CUP_DEPTH_TOPIC:-/camera/depth/image_raw}"
 export CUP_DEPTH_INFO_TOPIC="${CUP_DEPTH_INFO_TOPIC:-/camera/color/camera_info}"
 export CUP_COLOR_COMPRESSED="${CUP_COLOR_COMPRESSED:-0}"
+export CUP_LEFT_MAX_HZ="${CUP_LEFT_MAX_HZ:-4}"
+export CUP_MJPEG_MAX_FPS="${CUP_MJPEG_MAX_FPS:-4}"
 export CUP_MJPEG_PORT="${CUP_MJPEG_PORT:-8012}"
 export CUP_REQUIRE_MOUTH="${CUP_REQUIRE_MOUTH:-1}"
 # Fallbacks until Gemini CameraInfo arrives
@@ -78,6 +81,9 @@ export AIRBOT_HOST="${AIRBOT_HOST:-192.168.25.201}"
 export AIRBOT_PORT="${AIRBOT_PORT:-50071}"
 export AIRBOT_CLIENT_NAME="${AIRBOT_CLIENT_NAME:-rdk-x5-cup-grab-$$}"
 export AIRBOT_GRASP_Z_M="${AIRBOT_GRASP_Z_M:-0.25}"
+# Enter CENTER/PRISE within ±6 cm of target (ex: 19–31 cm) — no tiny dither.
+export AIRBOT_GRASP_Z_TOL_M="${AIRBOT_GRASP_Z_TOL_M:-0.06}"
+export AIRBOT_GRASP_CONFIRM_N="${AIRBOT_GRASP_CONFIRM_N:-2}"
 export AIRBOT_SERVO_MAX_STEP_M="${AIRBOT_SERVO_MAX_STEP_M:-0.008}"
 export AIRBOT_FOLLOW_MAX_STEP_M="${AIRBOT_FOLLOW_MAX_STEP_M:-0.008}"
 export AIRBOT_CART_MAX_STEP_M="${AIRBOT_CART_MAX_STEP_M:-0.010}"
@@ -85,14 +91,25 @@ export AIRBOT_Z_MIN_M="${AIRBOT_Z_MIN_M:-0.10}"
 export AIRBOT_FOLLOW_GAIN="${AIRBOT_FOLLOW_GAIN:-0.45}"
 export AIRBOT_SERVO_GAIN_XY="${AIRBOT_SERVO_GAIN_XY:-0.40}"
 export AIRBOT_SERVO_GAIN_Z="${AIRBOT_SERVO_GAIN_Z:-0.30}"
-# Grasp after center: open → +19 cm camZ → close → +5 cm up → −19 cm camZ
-export AIRBOT_GRASP_PUSH_M="${AIRBOT_GRASP_PUSH_M:-0.19}"
+# Nominal push at exactly z_target; live push = base + (range − z_target).
+# Base 0.69 m = former 0.54 + 15 cm deeper ADVANCE (RETREAT mirrors).
+export AIRBOT_GRASP_PUSH_M="${AIRBOT_GRASP_PUSH_M:-0.69}"
 export AIRBOT_GRASP_LIFT_M="${AIRBOT_GRASP_LIFT_M:-0.05}"
-export AIRBOT_GRASP_RETREAT_M="${AIRBOT_GRASP_RETREAT_M:-0.19}"
-# Centering (“plutôt centré”): ~7% half-image OR ~36 px, 3 confirms
+export AIRBOT_GRASP_RETREAT_M="${AIRBOT_GRASP_RETREAT_M:-0.69}"
+export AIRBOT_GRASP_PUSH_MIN_M="${AIRBOT_GRASP_PUSH_MIN_M:-0.08}"
+export AIRBOT_GRASP_PUSH_MAX_M="${AIRBOT_GRASP_PUSH_MAX_M:-0.90}"
+# Grasp wall-clock settles (pure sleeps between already-blocking motions).
+export AIRBOT_GRASP_SETTLE_S="${AIRBOT_GRASP_SETTLE_S:-0.25}"
+export AIRBOT_GRASP_STEP_PAUSE_S="${AIRBOT_GRASP_STEP_PAUSE_S:-0.02}"
+# Approach/center wall clock (independent of YOLO seek timeout).
+export AIRBOT_APPROACH_TIMEOUT_S="${AIRBOT_APPROACH_TIMEOUT_S:-45}"
+# Named-pose / Accueil home — was artificially crawl-slow at 0.05 rad/s.
+export AIRBOT_HOME_MAX_VEL="${AIRBOT_HOME_MAX_VEL:-0.12}"
+export AIRBOT_HOME_ACCEL="${AIRBOT_HOME_ACCEL:-0.18}"
+# Centering (“plutôt centré”): ~7% half-image OR ~36 px, 2 confirms (faster chain)
 export AIRBOT_CENTER_FRAC_TOL="${AIRBOT_CENTER_FRAC_TOL:-0.07}"
 export AIRBOT_CENTER_PX_TOL="${AIRBOT_CENTER_PX_TOL:-36}"
-export AIRBOT_CENTER_CONFIRM_N="${AIRBOT_CENTER_CONFIRM_N:-3}"
+export AIRBOT_CENTER_CONFIRM_N="${AIRBOT_CENTER_CONFIRM_N:-2}"
 export AIRBOT_CENTER_MAX_STEP_M="${AIRBOT_CENTER_MAX_STEP_M:-0.006}"
 # FOV-gated approach: keep bottle near image center while advancing in Z.
 # |err_u/v| ≥ gate → centering only (no Z). Soft band → strongly damped Z.
@@ -115,6 +132,8 @@ export AIRBOT_CAM_SZ="${AIRBOT_CAM_SZ:-1.0}"
 export AIRBOT_R_TCP_CAM="${AIRBOT_R_TCP_CAM:-0,0,1,1,0,0,0,-1,0}"
 export PYTHONPATH="${HOME}:${HOME}/vigibot-airbot/third_party:${PYTHONPATH:-}"
 
-nohup python3 "$NODE" >>"$LOG" 2>&1 &
+# -u: crash mid-approach used to leave an empty log (fully buffered stdout).
+: >"$LOG"
+nohup env PYTHONUNBUFFERED=1 python3 -u "$NODE" >>"$LOG" 2>&1 &
 echo $! >"$PIDFILE"
 echo "started cup_seek(grab) pid=$(cat "$PIDFILE") follow_only=$AIRBOT_FOLLOW_ONLY push=${AIRBOT_GRASP_PUSH_M}m lift=${AIRBOT_GRASP_LIFT_M}m log=$LOG"

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Official modelzoo Face on Gemini (shared_mem path):
-#   gemini_bridge_960.py  → /image JPEG 960x544 @~5fps
+#   gemini_bridge_960.py  → /image JPEG 960x544 @~12fps (worker encode)
 #   hobot_codec decode    → /hbmem_img
 #   mono2d multitask.hbm  → face/body/hand ROI  (/hobot_mono2d_body_detection)
-#   faceLandmark106pts    → /hobot_face_landmarks_detection
+#                           TROS hardcodes task_num=2 (dual BPU task threads)
+#   faceLandmark106pts    → /hobot_face_landmarks_detection (task_num=4)
 #   websocket             → :8000
 set -euo pipefail
 
@@ -92,24 +93,38 @@ elif [[ -f "$SHM_CFG" ]]; then
 fi
 export FACE_HBMEM_W=960
 export FACE_HBMEM_H=544
-export FACE_BRIDGE_FPS="${FACE_BRIDGE_FPS:-5}"
-export FACE_JPEG_QUALITY="${FACE_JPEG_QUALITY:-45}"
+# Encode worker + RELIABLE depth=8 keep spin free; stay at 5fps so landmarks can
+# match hbmem stamps (10fps + ~200ms delay → perpetual "frame find ai ts fail").
+# RAW color: compressed→re-JPEG path dropped multitask face ROIs (body-only).
+# HARD-PIN (ignore inherited env): FPS experiments / _relancer_stack_now used to
+# poison Relancer children with sync=0 compressed=1 → whole face stack dead.
+export FACE_BRIDGE_FPS=5
+export FACE_JPEG_QUALITY=45
+export FACE_CODEC_FPS="${FACE_CODEC_FPS:-30}"
+export FACE_COLOR_COMPRESSED=0
+# X5: 1 physical BPU core; TROS mono2d task_num=2 / landmarks task_num=4 (hardcoded).
+# MUST stay sync (is_sync_mode=1): async breaks landmarks shared_mem matching
+# ("frame find ai ts … fail" → empty kps / perpetual bad landmarks).
+export FACE_IS_SYNC_MODE=1
+export FACE_DUMP_RENDER="${FACE_DUMP_RENDER:-0}"
+export CUP_BPU_CORES="${CUP_BPU_CORES:-0,1}"
 
 cd "$RUN"
 rm -f "$FACE_LOG" "$PIPE_LOG" "$MONO_LOG"
 
-echo "[face-gemini] bridge JPEG 960x544 @${FACE_BRIDGE_FPS}fps (modelzoo path, cup paused)"
+echo "[face-gemini] bridge JPEG 960x544 @${FACE_BRIDGE_FPS}fps compressed=${FACE_COLOR_COMPRESSED} (BPU sync=${FACE_IS_SYNC_MODE})"
 nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
   FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-}" \
   RMW_FASTRTPS_USE_QOS_FROM_XML="${RMW_FASTRTPS_USE_QOS_FROM_XML:-0}" \
   FACE_BRIDGE_FPS="$FACE_BRIDGE_FPS" FACE_JPEG_QUALITY="$FACE_JPEG_QUALITY" \
+  FACE_COLOR_COMPRESSED="$FACE_COLOR_COMPRESSED" \
   FACE_HBMEM_W="$FACE_HBMEM_W" FACE_HBMEM_H="$FACE_HBMEM_H" \
   python3 /home/sunrise/gemini_bridge_960.py >"$PIPE_LOG" 2>&1 &
 echo $! >/tmp/gemini_bridge_960.pid
 echo $! >/tmp/face_gemini_pipeline.pid
 sleep 2
 
-echo "[face-gemini] hobot_codec jpeg→hbmem"
+echo "[face-gemini] hobot_codec jpeg→hbmem @${FACE_CODEC_FPS}fps"
 nohup ros2 launch hobot_codec hobot_codec_decode.launch.py \
   codec_in_mode:=ros \
   codec_out_mode:=shared_mem \
@@ -117,14 +132,15 @@ nohup ros2 launch hobot_codec hobot_codec_decode.launch.py \
   codec_out_format:=nv12 \
   codec_sub_topic:=/image \
   codec_pub_topic:=/hbmem_img \
-  codec_input_framerate:=5 \
+  codec_input_framerate:="$FACE_CODEC_FPS" \
   >>"$FACE_LOG" 2>&1 &
 echo $! >/tmp/hobot_codec_decode.pid
 sleep 2
 
-echo "[face-gemini] mono2d multitask (shared_mem)"
+echo "[face-gemini] mono2d multitask (shared_mem, sync=${FACE_IS_SYNC_MODE}, image_gap=1, task_num=2)"
 rm -f /tmp/face_bpu_pause.flag
-cat >/tmp/mono2d_watchdog.sh <<'WATCH'
+# Expand vars now into watchdog (FACE_IS_SYNC_MODE / FACE_DUMP_RENDER).
+cat >/tmp/mono2d_watchdog.sh <<WATCH
 #!/usr/bin/env bash
 set +u
 source /opt/ros/humble/setup.bash
@@ -146,16 +162,18 @@ while true; do
     sleep 1
     continue
   fi
-  echo "[mono2d] start $(date -Iseconds)" >>/tmp/mono2d_body.log
-  ros2 run mono2d_body_detection mono2d_body_detection --ros-args \
-    --log-level warn \
-    -p is_shared_mem_sub:=1 \
-    -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection \
-    -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm \
-    -p model_type:=0 \
-    -p image_gap:=1 \
+  echo "[mono2d] start \$(date -Iseconds) sync=${FACE_IS_SYNC_MODE} dump=${FACE_DUMP_RENDER}" >>/tmp/mono2d_body.log
+  ros2 run mono2d_body_detection mono2d_body_detection --ros-args \\
+    --log-level warn \\
+    -p is_shared_mem_sub:=1 \\
+    -p is_sync_mode:=${FACE_IS_SYNC_MODE} \\
+    -p dump_render_img:=${FACE_DUMP_RENDER} \\
+    -p ai_msg_pub_topic_name:=/hobot_mono2d_body_detection \\
+    -p model_file_name:=config/multitask_body_head_face_hand_kps_960x544.hbm \\
+    -p model_type:=0 \\
+    -p image_gap:=1 \\
     >>/tmp/mono2d_body.log 2>&1
-  echo "[mono2d] exit=$? $(date -Iseconds) — restart in 2s" >>/tmp/mono2d_body.log
+  echo "[mono2d] exit=\$? \$(date -Iseconds) — restart in 2s" >>/tmp/mono2d_body.log
   sleep 2
 done
 WATCH
@@ -166,10 +184,12 @@ echo $! >/tmp/mono2d_watchdog.pid
 echo $! >/tmp/mono2d_body.pid
 sleep 3
 
-echo "[face-gemini] faceLandmark106pts"
+echo "[face-gemini] faceLandmark106pts (sync=${FACE_IS_SYNC_MODE}, task_num=4 hardcoded)"
 nohup ros2 run face_landmarks_detection face_landmarks_detection --ros-args \
   --log-level warn \
   -p is_shared_mem_sub:=1 \
+  -p is_sync_mode:="$FACE_IS_SYNC_MODE" \
+  -p dump_render_img:="$FACE_DUMP_RENDER" \
   -p model_file_name:="$MODEL_LM" \
   -p ai_msg_pub_topic_name:=/hobot_face_landmarks_detection \
   -p ai_msg_sub_topic_name:=/hobot_mono2d_body_detection \
@@ -178,12 +198,12 @@ echo $! >/tmp/face_landmarks_det.pid
 echo $! >/tmp/face_landmarks_launch.pid
 sleep 1
 
-echo "[face-gemini] websocket :8000"
+echo "[face-gemini] websocket :8000 (image-only — overlay drawing off hot path)"
 nohup ros2 launch websocket websocket.launch.py \
   websocket_image_topic:=/image \
   websocket_smart_topic:=/hobot_face_landmarks_detection \
-  websocket_only_show_image:=False \
-  websocket_output_fps:=0 \
+  websocket_only_show_image:=True \
+  websocket_output_fps:=8 \
   >>"$FACE_LOG" 2>&1 &
 
 # Mouth: sensitive + handoff (kill old so :8011 binds).
@@ -192,9 +212,11 @@ for pid in $(pgrep -f '/home/sunrise/[m]outh_open_alert.py' || true); do
 done
 sleep 1
 fuser -k 8011/tcp 2>/dev/null || true
-export MOUTH_OPEN_THRESH="${MOUTH_OPEN_THRESH:-0.28}"
-export MOUTH_CLOSE_THRESH="${MOUTH_CLOSE_THRESH:-0.16}"
-export MOUTH_OPEN_CONFIRM_N="${MOUTH_OPEN_CONFIRM_N:-3}"
+export MOUTH_OPEN_THRESH="${MOUTH_OPEN_THRESH:-0.22}"
+export MOUTH_CLOSE_THRESH="${MOUTH_CLOSE_THRESH:-0.14}"
+export MOUTH_OPEN_CONFIRM_N="${MOUTH_OPEN_CONFIRM_N:-1}"
+export MOUTH_HOLD_S="${MOUTH_HOLD_S:-0}"
+export MOUTH_GAP_GRACE_S="${MOUTH_GAP_GRACE_S:-0.60}"
 nohup python3 /home/sunrise/mouth_open_alert.py >/tmp/mouth_open_alert.log 2>&1 &
 echo $! >/tmp/mouth_open_alert.pid
 if [[ -x /home/sunrise/inject_mouth_overlay.sh ]]; then
@@ -210,7 +232,8 @@ sleep 1
 export CUP_REQUIRE_MOUTH=1
 export CUP_START_GEMINI_AT_BOOT=0
 export CUP_FREEZE_FACE=1
-export CUP_MJPEG_MAX_FPS="${CUP_MJPEG_MAX_FPS:-8}"
+export CUP_MJPEG_MAX_FPS="${CUP_MJPEG_MAX_FPS:-4}"
+export CUP_LEFT_MAX_HZ="${CUP_LEFT_MAX_HZ:-4}"
 nohup python3 /home/sunrise/cup_stereo_distance.py >/tmp/cup_stereo_distance.log 2>&1 &
 echo $! >/tmp/cup_stereo_distance.pid
 echo "[face-gemini] cup sequential (mouth→YOLO→depth, freeze face on seek)"

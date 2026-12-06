@@ -64,7 +64,8 @@ class EyeInHandServo:
     def __init__(self, arm: AirbotArm) -> None:
         self.arm = arm
         self.z_target = _env_float("AIRBOT_GRASP_Z_M", 0.25)
-        self.z_tol = _env_float("AIRBOT_GRASP_Z_TOL_M", 0.025)
+        # Accept ~19–31 cm band around 25 cm so we don't dither with tiny Z jogs.
+        self.z_tol = _env_float("AIRBOT_GRASP_Z_TOL_M", 0.06)
         self.xy_tol = _env_float("AIRBOT_GRASP_XY_TOL_M", 0.025)
         self.gain_xy = _env_float("AIRBOT_SERVO_GAIN_XY", 0.45)
         self.gain_z = _env_float("AIRBOT_SERVO_GAIN_Z", 0.35)
@@ -79,9 +80,11 @@ class EyeInHandServo:
         self.map_z = self.ext.map_z
         self._ready_hits = 0
         self._center_hits = 0
-        self.ready_confirm_n = max(1, int(_env_float("AIRBOT_GRASP_CONFIRM_N", 4)))
+        # 2 frames is enough to reject a single noisy depth/bbox spike;
+        # old defaults 4/3 added ~0.5–1.5 s of dead wait at each handoff.
+        self.ready_confirm_n = max(1, int(_env_float("AIRBOT_GRASP_CONFIRM_N", 2)))
         self.center_confirm_n = max(
-            1, int(_env_float("AIRBOT_CENTER_CONFIRM_N", 3))
+            1, int(_env_float("AIRBOT_CENTER_CONFIRM_N", 2))
         )
         # “Plutôt centré”: ~7% of half-image OR ~36 px (tune via env).
         self.center_frac_tol = _env_float("AIRBOT_CENTER_FRAC_TOL", 0.07)
@@ -99,13 +102,23 @@ class EyeInHandServo:
         )
         # One-shot lateral anti-windup: if |err_u| grows after a cam-X jog, flip
         # the image-u → cam-X sign once and log (does not touch R_tcp_cam).
+        # Needs N consecutive agreeing frames; thresholds resist YOLO jitter.
         self.anti_windup = os.environ.get(
             "AIRBOT_SERVO_ANTI_WINDUP", "1"
         ).strip().lower() in ("1", "true", "yes", "on")
+        # ~0.10 half-width ≈ 32 px @ 640w (was 0.04 ≈ 13 px — below jitter).
+        self.anti_u_grow_frac = _env_float("AIRBOT_ANTI_U_GROW_FRAC", 0.10)
+        # Min accepted lateral cam step before blaming sign (was 0.1 mm).
+        self.anti_u_min_d_cam = _env_float("AIRBOT_ANTI_U_MIN_D_CAM_M", 0.002)
+        self.anti_u_confirm_n = max(
+            1, int(_env_float("AIRBOT_ANTI_U_CONFIRM_N", 3))
+        )
         self._last_d_cam: list[float] = [0.0, 0.0, 0.0]
         self._servo_u_sign = 1.0
         self._prev_err_u: Optional[float] = None
         self._anti_u_latched = False
+        self._anti_u_hits = 0
+        self._anti_u_ref_err: Optional[float] = None
 
     def reset(self) -> None:
         self._ready_hits = 0
@@ -114,10 +127,16 @@ class EyeInHandServo:
         self._servo_u_sign = 1.0
         self._prev_err_u = None
         self._anti_u_latched = False
+        self._anti_u_hits = 0
+        self._anti_u_ref_err = None
 
     def reset_center(self) -> None:
         self._center_hits = 0
         self._prev_err_u = None
+        self._servo_u_sign = 1.0
+        self._anti_u_latched = False
+        self._anti_u_hits = 0
+        self._anti_u_ref_err = None
 
     def last_d_cam(self) -> list[float]:
         return list(self._last_d_cam)
@@ -126,26 +145,46 @@ class EyeInHandServo:
         return max(-self.max_step, min(self.max_step, v))
 
     def _maybe_anti_windup_u(self, err_u: float) -> str:
-        """If |err_u| grew after a lateral jog → flip u→camX once. Returns log tag."""
+        """If |err_u| grew after a lateral jog for N frames → flip u→camX once."""
         tag = ""
-        if (
-            self.anti_windup
-            and not self._anti_u_latched
-            and self._prev_err_u is not None
-            and abs(self._last_d_cam[0]) > 1e-4
-            and abs(err_u) > abs(self._prev_err_u) + 0.04
-            and err_u * self._prev_err_u > 0.0
-        ):
-            self._servo_u_sign *= -1.0
-            self._anti_u_latched = True
-            tag = (
-                f" ANTI_WINDUP_U flip→{self._servo_u_sign:+.0f} "
-                f"|err| {abs(self._prev_err_u):.2f}→{abs(err_u):.2f}"
+        if self.anti_windup and not self._anti_u_latched:
+            base = (
+                self._anti_u_ref_err
+                if self._anti_u_ref_err is not None
+                else self._prev_err_u
             )
-            print(
-                f"[EyeInHandServo]{tag} (latched; check AIRBOT_CAM_SX)",
-                flush=True,
+            candidate = (
+                base is not None
+                and abs(self._last_d_cam[0]) > self.anti_u_min_d_cam
+                and abs(err_u) > abs(base) + self.anti_u_grow_frac
+                and err_u * base > 0.0
             )
+            if candidate:
+                if self._anti_u_ref_err is None and self._prev_err_u is not None:
+                    self._anti_u_ref_err = float(self._prev_err_u)
+                self._anti_u_hits += 1
+                if self._anti_u_hits >= self.anti_u_confirm_n:
+                    ref = (
+                        self._anti_u_ref_err
+                        if self._anti_u_ref_err is not None
+                        else self._prev_err_u
+                    )
+                    self._servo_u_sign *= -1.0
+                    self._anti_u_latched = True
+                    self._anti_u_hits = 0
+                    self._anti_u_ref_err = None
+                    tag = (
+                        f" ANTI_WINDUP_U flip→{self._servo_u_sign:+.0f} "
+                        f"|err| {abs(ref or 0.0):.2f}→{abs(err_u):.2f}"
+                        f" (n={self.anti_u_confirm_n})"
+                    )
+                    print(
+                        f"[EyeInHandServo]{tag} (latched; check AIRBOT_CAM_SX)",
+                        flush=True,
+                    )
+            else:
+                self._anti_u_hits = 0
+                self._anti_u_ref_err = None
         self._prev_err_u = float(err_u)
         return tag
 
@@ -156,15 +195,43 @@ class EyeInHandServo:
         except Exception:
             return None
 
+    def _ensure_servo(self) -> None:
+        """Re-arm servo_control if lease was lost mid-approach."""
+        try:
+            if not bool(getattr(self.arm, "_armed", False)):
+                self.arm.arm()
+        except Exception:
+            # Caller surfaces jog errors; periodic re-arm is best-effort.
+            pass
+
     def _jog_cam(self, d_cam: list[float], blocking: bool = False) -> list[float]:
-        self._last_d_cam = [float(d_cam[0]), float(d_cam[1]), float(d_cam[2])]
+        self._ensure_servo()
         d_base = self.ext.cam_to_base(d_cam, self._tcp_orientation())
         # Clamp magnitude in base after transform.
         mag = math.sqrt(sum(c * c for c in d_base))
         if mag > self.max_step > 0:
             s = self.max_step / mag
             d_base = [c * s for c in d_base]
-        self.arm.jog_tcp(d_base, blocking=blocking)
+        ok = False
+        try:
+            ok = bool(self.arm.jog_tcp(d_base, blocking=blocking))
+        except Exception as exc:
+            # Lease drop mid-servo → one re-arm + retry.
+            msg = str(exc).lower()
+            if "not armed" in msg or "lease" in msg or "acquire" in msg:
+                self.arm.arm()
+                ok = bool(self.arm.jog_tcp(d_base, blocking=blocking))
+            else:
+                raise
+        # Only record displacement after jog_tcp accepted the move.
+        if ok:
+            self._last_d_cam = [
+                float(d_cam[0]),
+                float(d_cam[1]),
+                float(d_cam[2]),
+            ]
+        else:
+            self._last_d_cam = [0.0, 0.0, 0.0]
         return d_base
 
     def hold(self, message: str = "HOLD — cible perdue, pas de jog") -> ServoStatus:
@@ -524,13 +591,23 @@ class EyeInHandServo:
 def wait_until_ready(
     servo: EyeInHandServo,
     sample_fn,
-    timeout_s: float = 60.0,
+    timeout_s: Optional[float] = None,
     period_s: float = 0.12,
 ) -> Tuple[bool, str]:
-    """Call sample_fn() → Optional[ServoTarget] until ready or timeout."""
+    """Call sample_fn() → Optional[ServoTarget] until ready or timeout.
+
+    Default timeout from AIRBOT_APPROACH_TIMEOUT_S (45s) — not the YOLO seek 120s.
+    """
+    if timeout_s is None:
+        timeout_s = _env_float("AIRBOT_APPROACH_TIMEOUT_S", 45.0)
     t0 = time.monotonic()
     last = "waiting target"
+    last_rearm = 0.0
     while time.monotonic() - t0 < timeout_s:
+        now = time.monotonic()
+        if now - last_rearm >= 1.0:
+            last_rearm = now
+            servo._ensure_servo()
         tgt = sample_fn()
         if tgt is None:
             time.sleep(period_s)

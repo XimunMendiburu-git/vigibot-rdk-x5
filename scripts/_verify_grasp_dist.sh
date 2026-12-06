@@ -4,7 +4,7 @@ PID=$(cat /tmp/cup_stereo_distance.pid)
 echo "PID=$PID"
 tr '\0' '\n' < /proc/$PID/environ | grep -E 'AIRBOT_GRASP_Z_M|AIRBOT_GRASP_PUSH_M|AIRBOT_GRASP_RETREAT_M|AIRBOT_GRASP_LIFT_M' | sort
 echo ---
-grep -E 'grasp_z=0\.25|push=0\.19|25cm' /tmp/cup_stereo_distance.log | tail -8
+grep -E 'grasp_z=0\.25|push=0\.29|25cm' /tmp/cup_stereo_distance.log | tail -8
 echo ---
 ss -ltn | grep -E '8012|8014|8000' || true
 echo ---

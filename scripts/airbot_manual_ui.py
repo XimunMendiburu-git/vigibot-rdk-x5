@@ -20,15 +20,20 @@ Endpoints:
   POST /api/dry_run        {"enable": true|false}   (reconnect; default LIVE)
   POST /api/cup            {"action":"start"|"stop"}
   POST /api/mouth_tube     {"action":"start"|"stop"}
+  POST /api/restart        spawn ui_restart_pipeline.sh (async; Gemini face, not MIPI)
+  POST /api/yield          disarm + release gRPC lease (cup seek calls this before steal)
 
-Note: do not run cup seek / autonomous approach while freedrive is ON.
+Note: enabling Guide main (freedrive) auto-stops cup seek / mouth tube first.
+Do not start cup seek while freedrive is ON; OFF leaves seek stopped.
 """
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -94,6 +99,12 @@ MOUTH_START = os.environ.get(
 MOUTH_STOP = os.environ.get(
     "MOUTH_TUBE_STOP", "/home/sunrise/_stop_mouth_tube_approach.sh"
 )
+RESTART_SCRIPT = os.environ.get(
+    "AIRBOT_RESTART_SCRIPT",
+    os.path.expanduser("~/ui_restart_pipeline.sh"),
+)
+_RESTART_LOCK = threading.Lock()
+_RESTART_TS = 0.0
 
 
 def _manual_limits() -> SafetyLimits:
@@ -170,8 +181,28 @@ class ManualController:
             )
 
     def status(self) -> dict[str, Any]:
-        assert self.arm is not None
         with self.lock:
+            if self.arm is None:
+                return {
+                    "ok": True,
+                    "connected": False,
+                    "armed": False,
+                    "yielded": True,
+                    "estop": os.path.isfile(ESTOP_FLAG),
+                    "freedrive": False,
+                    "mode": "manual_ui",
+                    "dry_run": self.dry_run,
+                    "last_error": self.last_error,
+                    "last_ok": self.last_ok,
+                    "tcp_mm": [0.0, 0.0, 0.0],
+                    "cam_extrinsic": self.ext.describe(),
+                    "cam_mode": self.ext.mode,
+                    "procs": {
+                        "cup": _proc_running(CUP_STOP_PKILL),
+                        "mouth_tube": _proc_running("mouth_approach_ptp.py"),
+                        "teleop": _proc_running("ee_teleop_bridge.py"),
+                    },
+                }
             d = self.arm.to_dict()
             tcp = d.get("tcp") or [0, 0, 0]
             fd = bool(d.get("freedrive") or getattr(self.arm, "_freedrive", False))
@@ -251,29 +282,109 @@ class ManualController:
                 self.last_ok = "disarmed"
             self.last_error = ""
 
+    def yield_control(self) -> None:
+        """Release gRPC lease so cup seek can arm within ~1s (no SIGKILL wait).
+
+        Returns quickly even if the arm was never connected. Reconnect happens
+        in a background thread so POST /api/yield is not blocked on gRPC.
+        """
+        with self.lock:
+            arm = self.arm
+            if arm is None:
+                self._clear_active()
+                self.last_ok = "yield — already idle (no arm session)"
+                self.last_error = ""
+                return
+            try:
+                if bool(getattr(arm, "_freedrive", False)):
+                    arm.disable_freedrive(rearm=False)
+            except Exception:
+                pass
+            try:
+                arm.disarm()
+            except Exception:
+                pass
+            try:
+                # Drop client session entirely — frees P7 even if disarm partial.
+                arm.close()
+            except Exception:
+                pass
+            self.arm = None
+            self._clear_active()
+            self.last_ok = "yield — lease relâché (cup seek peut prendre le bras)"
+            self.last_error = ""
+
+        def _bg_reconnect() -> None:
+            with self.lock:
+                if self.arm is not None:
+                    return
+                try:
+                    self._connect()
+                except Exception as exc:
+                    self.last_error = f"yield reconnect: {exc}"
+
+        threading.Thread(
+            target=_bg_reconnect, daemon=True, name="ui-yield-reconnect"
+        ).start()
+
     def set_freedrive(self, enable: bool) -> None:
         """Toggle gravity-compensation hand-guide mode (SDK freedrive)."""
         assert self.arm is not None
         with self.lock:
             self._check_estop()
             if enable:
-                # Refuse if cup seek / mouth tube already running.
-                if _proc_running(CUP_STOP_PKILL):
-                    raise RuntimeError(
-                        "Cup seek actif — Stop cup avant Guide main (freedrive)"
-                    )
-                if _proc_running("mouth_approach_ptp.py"):
-                    raise RuntimeError(
-                        "MouthTube actif — Stop MouthTube avant Guide main"
-                    )
+                # Invert old refuse: stop competing arm clients, then freedrive.
+                stopped_cup = self._stop_cup_seek_unlocked()
+                stopped_mouth = self._stop_mouth_tube_unlocked()
+                # Teleop / other seekers also hold the gRPC lease.
+                if _proc_running("ee_teleop_bridge.py"):
+                    _run(["pkill", "-f", "ee_teleop_bridge.py"], ignore=True)
+                if stopped_cup or stopped_mouth:
+                    # Let dead clients drop AcquireControl (P7 lease settle).
+                    time.sleep(2.5)
                 open(ACTIVE_FLAG, "w").write(f"ts={time.time():.3f}\n")
-                self.arm.enable_freedrive()
-                self.last_ok = "FREEDRIVE ACTIF — déplacer le bras à la main"
+                try:
+                    self.arm.enable_freedrive()
+                except RuntimeError:
+                    # Lease sometimes still held briefly after cup pkill.
+                    time.sleep(2.0)
+                    self.arm.enable_freedrive()
+                if stopped_cup:
+                    self.last_ok = "cup seek arrêté — Guide main ON"
+                else:
+                    self.last_ok = "FREEDRIVE ACTIF — déplacer le bras à la main"
             else:
+                # Leave cup/mouth seek stopped — user restarts via button or mouth.
                 self.arm.disable_freedrive(rearm=False)
                 self._clear_active()
                 self.last_ok = "Guide main OFF — Arm pour reprendre le servo"
             self.last_error = ""
+
+    def _stop_cup_seek_unlocked(self) -> bool:
+        """Stop cup_stereo_distance + flags. Returns True if it was running."""
+        was = _proc_running(CUP_STOP_PKILL)
+        _run(["pkill", "-f", CUP_STOP_PKILL], ignore=True)
+        for f in (
+            "/tmp/cup_seek_active.flag",
+            "/tmp/cup_stereo_distance.pid",
+        ):
+            try:
+                if os.path.isfile(f):
+                    os.remove(f)
+            except OSError:
+                pass
+        return was
+
+    def _stop_mouth_tube_unlocked(self) -> bool:
+        """Stop mouth approach if running. Returns True if it was running."""
+        was = _proc_running("mouth_approach_ptp.py")
+        if not was:
+            return False
+        if os.path.isfile(MOUTH_STOP):
+            _run(["bash", MOUTH_STOP], ignore=True)
+        else:
+            _run(["pkill", "-f", "mouth_approach_ptp.py"], ignore=True)
+        return True
 
     def set_dry_run(self, enable: bool) -> None:
         with self.lock:
@@ -401,16 +512,8 @@ class ManualController:
     def cup(self, action: str) -> None:
         action = action.strip().lower()
         if action == "stop":
-            _run(["pkill", "-f", CUP_STOP_PKILL], ignore=True)
-            for f in (
-                "/tmp/cup_seek_active.flag",
-                "/tmp/cup_stereo_distance.pid",
-            ):
-                try:
-                    if os.path.isfile(f):
-                        os.remove(f)
-                except OSError:
-                    pass
+            with self.lock:
+                self._stop_cup_seek_unlocked()
             self.last_ok = "cup seek stop"
         elif action == "start":
             assert self.arm is not None
@@ -430,11 +533,12 @@ class ManualController:
     def mouth_tube(self, action: str) -> None:
         action = action.strip().lower()
         if action == "stop":
-            if os.path.isfile(MOUTH_STOP):
-                _run(["bash", MOUTH_STOP], ignore=True)
-            else:
-                _run(["pkill", "-f", "mouth_approach_ptp.py"], ignore=True)
-                open(ESTOP_FLAG, "w").write(f"ts={time.time():.3f} src=mouth_stop\n")
+            with self.lock:
+                if not self._stop_mouth_tube_unlocked():
+                    if os.path.isfile(MOUTH_STOP):
+                        _run(["bash", MOUTH_STOP], ignore=True)
+                    else:
+                        _run(["pkill", "-f", "mouth_approach_ptp.py"], ignore=True)
             self.last_ok = "mouth_tube stop"
         elif action == "start":
             assert self.arm is not None
@@ -456,6 +560,34 @@ class ManualController:
         else:
             raise ValueError("action start|stop")
         self.last_error = ""
+
+    def restart_pipeline(self) -> dict[str, Any]:
+        """Spawn ui_restart_pipeline.sh async (hard-kill cam → Gemini face)."""
+        global _RESTART_TS
+        script = RESTART_SCRIPT
+        with _RESTART_LOCK:
+            now = time.monotonic()
+            if now - _RESTART_TS < 8.0:
+                raise RuntimeError("restart already in progress — réessayer dans quelques s")
+            if not os.path.isfile(script):
+                raise RuntimeError(f"missing {script}")
+            _RESTART_TS = now
+            try:
+                # Script self-logs to /tmp/ui_restart_pipeline.log — don't block HTTP.
+                subprocess.Popen(
+                    ["bash", script],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError as exc:
+                raise RuntimeError(str(exc)) from exc
+            sys.stderr.write(
+                f"[manual_ui] Relancer → spawned {script} (log /tmp/ui_restart_pipeline.log)\n"
+            )
+            self.last_ok = "pipeline Relancer lancé (async)"
+            self.last_error = ""
+            return {"ok": True, "message": "pipeline restart launched", "script": script}
 
     @staticmethod
     def _clear_active() -> None:
@@ -533,6 +665,10 @@ OVERLAY_JS = r"""
     "#airbot-manual-ui .fd-banner.show{display:block;}",
     "#airbot-manual-ui .warn{background:#ef6c00;color:#fff;}",
     "#airbot-manual-ui .ok{background:#2e7d32;color:#fff;}",
+    "#airbot-manual-ui .restart{background:#1565c0;color:#fff;font-size:14px;",
+    "padding:12px 14px;width:100%;letter-spacing:.04em;border:2px solid #90caf9;}",
+    "#airbot-manual-ui .restart:disabled{opacity:.65;cursor:wait;}",
+    "#airbot-manual-ui .restart-hint{font-size:11px;opacity:.85;margin:2px 0 6px;min-height:1.2em;}",
     "#airbot-manual-ui .pose{font:11px/1.35 ui-monospace,Consolas,monospace;",
     "background:rgba(0,0,0,.35);padding:6px 8px;border-radius:8px;margin-top:6px;}",
     "#airbot-manual-ui .err{color:#ff8a80;font-size:11px;min-height:1.2em;margin-top:4px;}",
@@ -551,6 +687,8 @@ OVERLAY_JS = r"""
     '<div class="row"><button type="button" class="estop" id="amu-estop">ESTOP</button></div>' +
     '<div class="row"><button type="button" class="freedrive" id="amu-fd">' +
     'Guide main OFF</button></div>' +
+    '<div class="row"><button type="button" class="restart" id="amu-restart">Relancer</button></div>' +
+    '<div class="restart-hint" id="amu-restart-hint"></div>' +
     '<div class="row">' +
     '<button type="button" class="warn" id="amu-clear">Clear ESTOP</button>' +
     '<button type="button" class="ok" id="amu-arm">Arm</button>' +
@@ -595,11 +733,16 @@ OVERLAY_JS = r"""
   document.body.appendChild(root);
 
   var busy = false;
+  var restarting = false;
   function setBusy(v){
     busy = v;
     var btns = root.querySelectorAll("button");
     for (var i=0;i<btns.length;i++){
       if (btns[i].id === "amu-estop") continue;
+      if (btns[i].id === "amu-restart" && restarting) {
+        btns[i].disabled = true;
+        continue;
+      }
       btns[i].disabled = !!v;
     }
   }
@@ -684,6 +827,44 @@ OVERLAY_JS = r"""
     var on = document.getElementById("amu-fd").classList.contains("on");
     act("/api/freedrive", {enable: !on});
   };
+  document.getElementById("amu-restart").onclick = function(){
+    if (restarting || busy) return;
+    if (!window.confirm("Relancer Face Landmarks Gemini + YOLO / stéréo ?\\n(tue les anciens process caméra, pas MIPI)")) return;
+    var btn = document.getElementById("amu-restart");
+    var hint = document.getElementById("amu-restart-hint");
+    restarting = true;
+    if (btn) { btn.disabled = true; btn.textContent = "Relance…"; }
+    if (hint) hint.textContent = "Arrêt caméra + redémarrage Gemini (~20–40s)…";
+    fetch(BASE + "/api/restart", { method: "POST", cache: "no-store",
+      headers: {"Content-Type":"application/json"}, body: "{}" })
+      .then(function(r){ return r.json().catch(function(){ return {}; }); })
+      .then(function(j){
+        if (hint) {
+          hint.textContent = (j && j.ok === false)
+            ? ("Erreur: " + (j.error || "échec"))
+            : "Pipeline en cours de relance — flux vidéo revient bientôt";
+        }
+        if (j && j.ok === false) {
+          restarting = false;
+          if (btn) { btn.disabled = false; btn.textContent = "Relancer"; }
+          return;
+        }
+        setTimeout(function(){
+          restarting = false;
+          if (btn) { btn.disabled = false; btn.textContent = "Relancer"; }
+          if (hint) hint.textContent = "Relance lancée — rafraîchis si le flux ne revient pas";
+          refresh();
+        }, 12000);
+      })
+      .catch(function(e){
+        if (hint) hint.textContent = "Relance lancée (réponse HTTP coupée) — attente…";
+        setTimeout(function(){
+          restarting = false;
+          if (btn) { btn.disabled = false; btn.textContent = "Relancer"; }
+          refresh();
+        }, 12000);
+      });
+  };
   document.getElementById("amu-clear").onclick = function(){ act("/api/clear_estop", {}); };
   document.getElementById("amu-arm").onclick = function(){ act("/api/arm", {armed:true}); };
   document.getElementById("amu-disarm").onclick = function(){ act("/api/arm", {armed:false}); };
@@ -752,8 +933,11 @@ a{color:#8ec7ff;}
     <li>Pas jog défaut: __STEP_MM__ mm / __STEP_DEG__ ° (plafond serveur __STEP_MM_MAX__ mm)</li>
     <li>Intervalle mini entre commandes: __MIN_INTERVAL__ s</li>
     <li>ESTOP soft: /tmp/airbot_estop.flag</li>
-    <li><b>Guide main</b> (freedrive / gravity compensation): bras déplaçable à la main.
-        Ne pas lancer cup seek / MouthTube pendant FREEDRIVE ACTIF. ESTOP désactive auto.</li>
+    <li><b>Guide main</b> (freedrive / gravity compensation): arrête auto cup seek / MouthTube
+        puis active la compensation de gravité. OFF laisse seek arrêté (Cup start / MouthTube).
+        ESTOP désactive auto.</li>
+    <li><b>Relancer</b>: hard-kill caméra / Face / bridge puis redémarre Gemini
+        (<code>ui_restart_pipeline.sh</code>) — jamais MIPI. POST <code>/api/restart</code>.</li>
   </ul>
 </main>
 <script src="/overlay.js"></script>
@@ -816,6 +1000,15 @@ class _Handler(BaseHTTPRequestHandler):
         if path in ("/api/status", "/status"):
             self._json(200, {"ok": True, "status": _CTRL.status()})
             return
+        if path in ("/api/restart", "/restart"):
+            try:
+                info = _CTRL.restart_pipeline()
+                self._json(200, {**info, "status": _CTRL.status()})
+            except Exception as exc:
+                code = 429 if "already in progress" in str(exc) else 400
+                _CTRL.last_error = str(exc)
+                self._json(code, {"ok": False, "error": str(exc), "status": _CTRL.status()})
+            return
         self._json(404, {"ok": False, "error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -829,12 +1022,18 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(400, {"ok": False, "error": "bad json"})
             return
         try:
+            if path in ("/api/restart", "/restart"):
+                info = _CTRL.restart_pipeline()
+                self._json(200, {**info, "status": _CTRL.status()})
+                return
             if path == "/api/estop":
                 _CTRL.estop()
             elif path == "/api/clear_estop":
                 _CTRL.clear_estop()
             elif path == "/api/arm":
                 _CTRL.set_armed(bool(body.get("armed", True)))
+            elif path in ("/api/yield", "/yield"):
+                _CTRL.yield_control()
             elif path == "/api/freedrive":
                 _CTRL.set_freedrive(bool(body.get("enable", True)))
             elif path == "/api/jog":
@@ -865,8 +1064,9 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._json(200, {"ok": True, "status": _CTRL.status()})
         except Exception as exc:
+            code = 429 if "already in progress" in str(exc) else 400
             _CTRL.last_error = str(exc)
-            self._json(400, {"ok": False, "error": str(exc), "status": _CTRL.status()})
+            self._json(code, {"ok": False, "error": str(exc), "status": _CTRL.status()})
 
 
 def main() -> None:
@@ -876,6 +1076,16 @@ def main() -> None:
     if _env_bool("AIRBOT_FORCE_LIVE", True) and not _env_bool("AIRBOT_DRY_RUN", False):
         os.environ["AIRBOT_DRY_RUN"] = "0"
     _CTRL = ManualController()
+
+    def _shutdown_yield(*_a: Any) -> None:
+        try:
+            if _CTRL is not None:
+                _CTRL.yield_control()
+        except Exception:
+            pass
+
+    atexit.register(_shutdown_yield)
+    signal.signal(signal.SIGTERM, lambda *_: (_shutdown_yield(), sys.exit(0)))
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT_DEFAULT), _Handler)
     httpd.daemon_threads = True
     print(
@@ -888,11 +1098,7 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
-        try:
-            if _CTRL and _CTRL.arm:
-                _CTRL.arm.close()
-        except Exception:
-            pass
+        _shutdown_yield()
         httpd.server_close()
 
 
