@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start cup-seek node (mouth trigger → stereo + YOLO → distance).
+# Start cup-seek node (mouth alert → YOLO cup → approach → grasp).
 set -eo pipefail
 NODE="${CUP_NODE_PATH:-$HOME/cup_stereo_distance.py}"
 LOG="${CUP_LOG_PATH:-/tmp/cup_stereo_distance.log}"
@@ -13,6 +13,18 @@ if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   echo "already running pid=$(cat "$PIDFILE")"
   exit 0
 fi
+
+# Single AIRBOT lease: stop mouth-tube / teleop / manual UI (do NOT touch ESTOP).
+# Manual UI is restored when cup returns to idle after grab.
+if [[ -f /tmp/airbot_manual_ui.pid ]]; then
+  kill "$(cat /tmp/airbot_manual_ui.pid)" 2>/dev/null || true
+fi
+pkill -f 'airbot_manual_ui.py' 2>/dev/null || true
+pkill -f 'mouth_approach_ptp.py' 2>/dev/null || true
+pkill -f 'ee_teleop_bridge.py' 2>/dev/null || true
+fuser -k 8014/tcp 2>/dev/null || true
+rm -f /tmp/mouth_approach_ptp.pid /tmp/airbot_manual_ui.active /tmp/airbot_manual_ui.pid 2>/dev/null || true
+sleep 0.5
 
 set +u
 # shellcheck disable=SC1091
@@ -28,7 +40,7 @@ export CUP_STEREO_SCRIPT="$STEREO_SCRIPT"
 # Depth starts ONLY after YOLO sees a cup (see cup_stereo_distance.py).
 export CUP_AUTO_START_STEREO="${CUP_AUTO_START_STEREO:-1}"
 export CUP_FREEZE_FACE="${CUP_FREEZE_FACE:-0}"
-export CUP_CLASS_NAMES="${CUP_CLASS_NAMES:-cup}"
+export CUP_CLASS_NAMES="${CUP_CLASS_NAMES:-cup,bottle}"
 export CUP_SCORE_TH="${CUP_SCORE_TH:-0.18}"
 export CUP_CONFIRM_N="${CUP_CONFIRM_N:-1}"
 export CUP_INFER_EVERY="${CUP_INFER_EVERY:-1}"
@@ -40,6 +52,7 @@ export CUP_DEPTH_TOPIC="${CUP_DEPTH_TOPIC:-/camera/depth/image_raw}"
 export CUP_DEPTH_INFO_TOPIC="${CUP_DEPTH_INFO_TOPIC:-/camera/color/camera_info}"
 export CUP_COLOR_COMPRESSED="${CUP_COLOR_COMPRESSED:-0}"
 export CUP_MJPEG_PORT="${CUP_MJPEG_PORT:-8012}"
+export CUP_REQUIRE_MOUTH="${CUP_REQUIRE_MOUTH:-1}"
 # Fallbacks until Gemini CameraInfo arrives
 export CUP_STEREO_FX="${CUP_STEREO_FX:-450.0}"
 export CUP_STEREO_FY="${CUP_STEREO_FY:-450.0}"
@@ -53,6 +66,55 @@ export CUP_FORCE_DEMO="${CUP_FORCE_DEMO:-0}"
 export CUP_STEREO_WAIT_S="${CUP_STEREO_WAIT_S:-25}"
 export CUP_DEMO_Z_M="${CUP_DEMO_Z_M:-0.85}"
 
+# AIRBOT: mouth alert → cup seek → approach → actual GRASP (not follow-only).
+# Speeds / steps match manual UI reduced caps.
+export AIRBOT_ENABLE="${AIRBOT_ENABLE:-1}"
+export AIRBOT_AUTO_APPROACH="${AIRBOT_AUTO_APPROACH:-1}"
+export AIRBOT_FOLLOW_2D="${AIRBOT_FOLLOW_2D:-1}"
+export AIRBOT_FOLLOW_ONLY="${AIRBOT_FOLLOW_ONLY:-0}"
+export AIRBOT_DRY_RUN="${AIRBOT_DRY_RUN:-0}"
+export AIRBOT_FORCE_LIVE="${AIRBOT_FORCE_LIVE:-1}"
+export AIRBOT_HOST="${AIRBOT_HOST:-192.168.25.201}"
+export AIRBOT_PORT="${AIRBOT_PORT:-50071}"
+export AIRBOT_CLIENT_NAME="${AIRBOT_CLIENT_NAME:-rdk-x5-cup-grab-$$}"
+export AIRBOT_GRASP_Z_M="${AIRBOT_GRASP_Z_M:-0.25}"
+export AIRBOT_SERVO_MAX_STEP_M="${AIRBOT_SERVO_MAX_STEP_M:-0.008}"
+export AIRBOT_FOLLOW_MAX_STEP_M="${AIRBOT_FOLLOW_MAX_STEP_M:-0.008}"
+export AIRBOT_CART_MAX_STEP_M="${AIRBOT_CART_MAX_STEP_M:-0.010}"
+export AIRBOT_Z_MIN_M="${AIRBOT_Z_MIN_M:-0.10}"
+export AIRBOT_FOLLOW_GAIN="${AIRBOT_FOLLOW_GAIN:-0.45}"
+export AIRBOT_SERVO_GAIN_XY="${AIRBOT_SERVO_GAIN_XY:-0.40}"
+export AIRBOT_SERVO_GAIN_Z="${AIRBOT_SERVO_GAIN_Z:-0.30}"
+# Grasp after center: open → +19 cm camZ → close → +5 cm up → −19 cm camZ
+export AIRBOT_GRASP_PUSH_M="${AIRBOT_GRASP_PUSH_M:-0.19}"
+export AIRBOT_GRASP_LIFT_M="${AIRBOT_GRASP_LIFT_M:-0.05}"
+export AIRBOT_GRASP_RETREAT_M="${AIRBOT_GRASP_RETREAT_M:-0.19}"
+# Centering (“plutôt centré”): ~7% half-image OR ~36 px, 3 confirms
+export AIRBOT_CENTER_FRAC_TOL="${AIRBOT_CENTER_FRAC_TOL:-0.07}"
+export AIRBOT_CENTER_PX_TOL="${AIRBOT_CENTER_PX_TOL:-36}"
+export AIRBOT_CENTER_CONFIRM_N="${AIRBOT_CENTER_CONFIRM_N:-3}"
+export AIRBOT_CENTER_MAX_STEP_M="${AIRBOT_CENTER_MAX_STEP_M:-0.006}"
+# FOV-gated approach: keep bottle near image center while advancing in Z.
+# |err_u/v| ≥ gate → centering only (no Z). Soft band → strongly damped Z.
+export AIRBOT_APPROACH_GATE_FRAC="${AIRBOT_APPROACH_GATE_FRAC:-0.18}"
+export AIRBOT_APPROACH_SOFT_FRAC="${AIRBOT_APPROACH_SOFT_FRAC:-0.10}"
+export AIRBOT_APPROACH_Z_DAMP="${AIRBOT_APPROACH_Z_DAMP:-0.25}"
+# Lost-target: hold immediately; reverse last Z after N miss frames; no blind jog.
+export AIRBOT_LOST_HOLD_FRAMES="${AIRBOT_LOST_HOLD_FRAMES:-3}"
+export AIRBOT_LOST_REVERSE_FRAMES="${AIRBOT_LOST_REVERSE_FRAMES:-6}"
+# Eye-in-hand: cam → TCP → base (NOT legacy base_fixed).
+export AIRBOT_CAM_MODE="${AIRBOT_CAM_MODE:-tcp}"
+export AIRBOT_CAM_PRESET="${AIRBOT_CAM_PRESET:-gemini_wrist_v1}"
+# SX=-1: image-u (err_u>0 = droite) → jog camX avec polarité corrigée
+# (évite la divergence latérale / feedback positif eye-in-hand).
+export AIRBOT_CAM_SX="${AIRBOT_CAM_SX:--1.0}"
+export AIRBOT_CAM_SY="${AIRBOT_CAM_SY:-1.0}"
+export AIRBOT_CAM_SZ="${AIRBOT_CAM_SZ:-1.0}"
+# camZ→TCPx, camX→TCPy, camY→−TCPz (optical forward = gripper approach)
+# Ne pas inverser toute R_tcp_cam : polarité latérale = SX seul.
+export AIRBOT_R_TCP_CAM="${AIRBOT_R_TCP_CAM:-0,0,1,1,0,0,0,-1,0}"
+export PYTHONPATH="${HOME}:${HOME}/vigibot-airbot/third_party:${PYTHONPATH:-}"
+
 nohup python3 "$NODE" >>"$LOG" 2>&1 &
 echo $! >"$PIDFILE"
-echo "started cup_seek pid=$(cat "$PIDFILE") log=$LOG"
+echo "started cup_seek(grab) pid=$(cat "$PIDFILE") follow_only=$AIRBOT_FOLLOW_ONLY push=${AIRBOT_GRASP_PUSH_M}m lift=${AIRBOT_GRASP_LIFT_M}m log=$LOG"

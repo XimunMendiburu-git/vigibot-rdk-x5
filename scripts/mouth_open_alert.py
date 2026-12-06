@@ -506,19 +506,22 @@ OVERLAY_JS = r"""
   function cupLine(s) {
     if (!s) return "";
     if (s.cup_phase === "yolo_seek") {
-      return s.cup_message || "BOUCHE OUVERTE — YOLO cherche le gobelet";
+      return s.cup_message || "BOUCHE OUVERTE — YOLO cherche le gobelet → prise";
     }
     if (s.cup_phase === "stereo_ranging" || s.cup_phase === "starting_stereo") {
       return s.cup_message || "Gobelet vu — Gemini 335 profondeur…";
     }
     if (s.cup_phase === "found") {
-      return s.cup_message || "Distance YOLO + Gemini";
+      return s.cup_message || "Distance YOLO + Gemini — lancement approche";
     }
     if (s.cup_phase === "approach") {
-      return s.cup_message || "Approche bras eye-in-hand → 20 cm";
+      return s.cup_message || "Approche bras → 25 cm puis centrage";
+    }
+    if (s.cup_phase === "center") {
+      return s.cup_message || "Centrage image (2D) — puis prise";
     }
     if (s.cup_phase === "grasp") {
-      return s.cup_message || "Séquence de prise bouteille";
+      return s.cup_message || "PRISE — ouvrir → +19 cm → fermer → +5 cm → −19 cm";
     }
     if (s.cup_phase === "seeking") {
       return "Recherche gobelet… " + (s.cup_message || "");
@@ -547,14 +550,15 @@ OVERLAY_JS = r"""
     // Replace frozen Face :8000 view with YOLO :8012 as soon as handoff / cup runs.
     var cupLive = !!(s.alert || s.cup_phase === "yolo_seek" || s.cup_phase === "seeking" ||
       s.cup_phase === "stereo_ranging" || s.cup_phase === "starting_stereo" ||
-      s.cup_phase === "found" || s.cup_phase === "approach" || s.cup_phase === "grasp");
+      s.cup_phase === "found" || s.cup_phase === "approach" || s.cup_phase === "center" ||
+      s.cup_phase === "grasp");
     setYoloStage(cupLive);
     setYoloPanel(false);
 
     // Cup YOLO / depth takes priority over mouth badge once handoff fired.
     if (s.cup_phase === "yolo_seek" || s.cup_phase === "seeking") {
       el.className = "alert";
-      logo.textContent = "YOLO GOBELET";
+      logo.textContent = "YOLO → PRISE";
       sub.textContent = cup || (s.cup_message || "Recherche du gobelet…");
       meta.textContent = "flux remplacé → :8012 · " + (s.cup_message || "YOLO actif");
     } else if (s.cup_phase === "stereo_ranging" || s.cup_phase === "starting_stereo") {
@@ -564,13 +568,18 @@ OVERLAY_JS = r"""
       meta.textContent = s.cup_message || "";
     } else if (s.cup_phase === "approach") {
       el.className = "alert";
-      logo.textContent = "APPROCHE";
-      sub.textContent = cup || (s.cup_message || "Servo bras → 20 cm…");
+      logo.textContent = "APPROCHE 25cm";
+      sub.textContent = cup || (s.cup_message || "Servo bras → 25 cm puis centrage…");
+      meta.textContent = s.cup_message || "";
+    } else if (s.cup_phase === "center") {
+      el.className = "alert";
+      logo.textContent = "CENTRAGE";
+      sub.textContent = cup || (s.cup_message || "Centrage image 2D — puis prise…");
       meta.textContent = s.cup_message || "";
     } else if (s.cup_phase === "grasp") {
       el.className = "detected";
       logo.textContent = "PRISE";
-      sub.textContent = cup || (s.cup_message || "Séquence pince…");
+      sub.textContent = cup || (s.cup_message || "ouvrir → +19cm → fermer → +5cm → −19cm");
       meta.textContent = s.cup_message || "";
     } else if (s.cup_phase === "found" || hasDist) {
       el.className = "detected";
@@ -1060,6 +1069,7 @@ class MouthOpenAlert(Node):
             "stereo_ranging",
             "found",
             "approach",
+            "center",
             "grasp",
         ) or self._cup_seek_active()
         if cup_busy:

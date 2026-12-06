@@ -20,10 +20,13 @@ cp -f "$MODEL_LM" "$RUN/config/" 2>/dev/null || true
 cp -f "$MODEL_BODY" "$RUN/config/" 2>/dev/null || true
 cp -f /opt/tros/humble/lib/mono2d_body_detection/config/iou2*.json "$RUN/config/" 2>/dev/null || true
 
+# Hard-kill previous face/codec/websocket consumers (SIGKILL). Do NOT kill
+# orbbec/camera_container here — Relancer / cup owns Gemini USB lifecycle.
+# NEVER launch MIPI (start_face_landmarks.sh / mipi_cam).
 kill_pat() {
   local pat="$1"
   for pid in $(pgrep -f "$pat" || true); do
-    kill "$pid" 2>/dev/null || true
+    kill -9 "$pid" 2>/dev/null || true
   done
 }
 
@@ -35,6 +38,7 @@ for pat in \
   'yolo_face_roi_pub.py' \
   'mono2d_watchdog' \
   'cup_stereo_distance.py' \
+  '/home/sunrise/mouth_open_alert.py' \
   '/opt/tros/humble/lib/face_landmarks_detection/face_landmarks_detection' \
   '/opt/tros/humble/lib/mono2d_body_detection/mono2d_body_detection' \
   '/opt/tros/humble/lib/websocket/websocket' \
@@ -45,15 +49,29 @@ for pat in \
   'ros2 launch face_landmarks_detection' \
   'ros2 launch websocket' \
   'ros2 launch hobot_codec' \
-  'ros2 launch hobot_image_publisher'
+  'ros2 launch hobot_image_publisher' \
+  '/opt/tros/humble/lib/mipi_cam/mipi_cam' \
+  'mipi_cam_dual' \
+  'stereonet_model_node' \
+  'start_stereo_cup_pipeline' \
+  'body_det_face_landmarks_det.launch.py' \
+  'ffmpeg.*video[0-9]' \
+  'vigi-encode-gemini'
 do
   kill_pat "$pat"
 done
-fuser -k 8000/tcp 2>/dev/null || true
+fuser -k 8000/tcp 8011/tcp 2>/dev/null || true
 for pid in $(pgrep -f './sbin/nginx -p' || true); do
-  kill "$pid" 2>/dev/null || true
+  kill -9 "$pid" 2>/dev/null || true
 done
 sleep 2
+# Verify hard-kill took (second pass if needed)
+for pat in gemini_bridge_960 face_landmarks_detection mono2d_body_detection hobot_codec_republish mipi_cam; do
+  for pid in $(pgrep -f "$pat" || true); do
+    kill -9 "$pid" 2>/dev/null || true
+  done
+done
+sleep 1
 
 set +u
 source /opt/ros/humble/setup.bash
@@ -62,7 +80,12 @@ source /home/sunrise/ros2_ws/install/setup.bash 2>/dev/null || true
 set -u
 
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-if [[ -f "$SHM_CFG" ]]; then
+# Prefer Orbbec UDP profile when Relancer left it; else TROS SHM for codec↔mono2d.
+UDP_CFG="${FASTRTPS_DEFAULT_PROFILES_FILE:-/tmp/fastdds_udp_orbbec.xml}"
+if [[ -f "$UDP_CFG" ]]; then
+  export FASTRTPS_DEFAULT_PROFILES_FILE="$UDP_CFG"
+  export RMW_FASTRTPS_USE_QOS_FROM_XML=1
+elif [[ -f "$SHM_CFG" ]]; then
   export FASTRTPS_DEFAULT_PROFILES_FILE="$SHM_CFG"
   export RMW_FASTRTPS_USE_QOS_FROM_XML=1
   export ROS_DISABLE_LOANED_MESSAGES=0
@@ -76,7 +99,12 @@ cd "$RUN"
 rm -f "$FACE_LOG" "$PIPE_LOG" "$MONO_LOG"
 
 echo "[face-gemini] bridge JPEG 960x544 @${FACE_BRIDGE_FPS}fps (modelzoo path, cup paused)"
-nohup python3 /home/sunrise/gemini_bridge_960.py >"$PIPE_LOG" 2>&1 &
+nohup env RMW_IMPLEMENTATION=rmw_fastrtps_cpp \
+  FASTRTPS_DEFAULT_PROFILES_FILE="${FASTRTPS_DEFAULT_PROFILES_FILE:-}" \
+  RMW_FASTRTPS_USE_QOS_FROM_XML="${RMW_FASTRTPS_USE_QOS_FROM_XML:-0}" \
+  FACE_BRIDGE_FPS="$FACE_BRIDGE_FPS" FACE_JPEG_QUALITY="$FACE_JPEG_QUALITY" \
+  FACE_HBMEM_W="$FACE_HBMEM_W" FACE_HBMEM_H="$FACE_HBMEM_H" \
+  python3 /home/sunrise/gemini_bridge_960.py >"$PIPE_LOG" 2>&1 &
 echo $! >/tmp/gemini_bridge_960.pid
 echo $! >/tmp/face_gemini_pipeline.pid
 sleep 2
@@ -103,9 +131,12 @@ source /opt/ros/humble/setup.bash
 source /opt/tros/humble/setup.bash
 set -u
 export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
-CFG=/opt/tros/humble/lib/hobot_shm/config/shm_fastdds.xml
-if [[ -f "$CFG" ]]; then
-  export FASTRTPS_DEFAULT_PROFILES_FILE="$CFG"
+# Prefer Orbbec UDP FastDDS so AI topics match Relancer; else TROS SHM.
+if [[ -f /tmp/fastdds_udp_orbbec.xml ]]; then
+  export FASTRTPS_DEFAULT_PROFILES_FILE=/tmp/fastdds_udp_orbbec.xml
+  export RMW_FASTRTPS_USE_QOS_FROM_XML=1
+elif [[ -f /opt/tros/humble/lib/hobot_shm/config/shm_fastdds.xml ]]; then
+  export FASTRTPS_DEFAULT_PROFILES_FILE=/opt/tros/humble/lib/hobot_shm/config/shm_fastdds.xml
   export RMW_FASTRTPS_USE_QOS_FROM_XML=1
   export ROS_DISABLE_LOANED_MESSAGES=0
 fi
@@ -157,7 +188,7 @@ nohup ros2 launch websocket websocket.launch.py \
 
 # Mouth: sensitive + handoff (kill old so :8011 binds).
 for pid in $(pgrep -f '/home/sunrise/[m]outh_open_alert.py' || true); do
-  kill "$pid" 2>/dev/null || true
+  kill -9 "$pid" 2>/dev/null || true
 done
 sleep 1
 fuser -k 8011/tcp 2>/dev/null || true
@@ -171,8 +202,9 @@ if [[ -x /home/sunrise/inject_mouth_overlay.sh ]]; then
 fi
 
 # Cup sequential: idle until mouth handoff → pause face BPU → YOLO → depth.
+# Orbbec must already be up (ui_restart starts Gemini UDP); do not relaunch MIPI.
 for pid in $(pgrep -f '/home/sunrise/[c]up_stereo_distance.py' || true); do
-  kill "$pid" 2>/dev/null || true
+  kill -9 "$pid" 2>/dev/null || true
 done
 sleep 1
 export CUP_REQUIRE_MOUTH=1

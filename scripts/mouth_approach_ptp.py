@@ -505,10 +505,16 @@ class MouthApproachNode(Node):
     def _approach_axis_base(self) -> Tuple[float, float, float]:
         """Unit vector in base frame along camera +Z (toward scene / mouth)."""
         assert self._servo is not None
-        s = self._servo
-        d = [0.0, 0.0, 0.0]
-        # Advance along cam +Z mapped into base (sign from AIRBOT_CAM_SZ).
-        d[s.map_z] = float(s.sz)
+        from airbot.cam_tcp import CamTcpExtrinsic
+
+        ext = getattr(self._servo, "ext", None) or CamTcpExtrinsic.from_env()
+        ori = None
+        try:
+            if self._arm is not None:
+                _pos, ori = self._arm.get_pose()
+        except Exception:
+            ori = None
+        d = ext.cam_to_base([0.0, 0.0, 1.0], ori)
         n = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) or 1.0
         return d[0] / n, d[1] / n, d[2] / n
 

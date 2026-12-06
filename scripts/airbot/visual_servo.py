@@ -1,4 +1,10 @@
-"""Eye-in-hand P-servo: center bottle (X,Y) and bring Z → target distance."""
+"""Eye-in-hand P-servo: approach Z→25 cm, then 2D-center bottle in image.
+
+Coupled FOV law during APPROACH_TO_25CM:
+  - Image (u,v) errors drive XY so the bbox stays near image center.
+  - Z advance is gated: if |err_u| or |err_v| is large → center only (no Z).
+  - Mild off-center → reduced Z step + XY correction.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +14,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from .cam_tcp import CamTcpExtrinsic
 from .driver import AirbotArm
 
 
@@ -34,49 +41,188 @@ class ServoStatus:
     err_xy_m: float
     err_z_m: float
     message: str
+    # Optional image-space diagnostics (normalized half-image units).
+    err_u: float = 0.0
+    err_v: float = 0.0
+    z_gated: bool = False
+    last_d_cam: Optional[list] = None
 
 
 class EyeInHandServo:
     """
-    Map camera-frame errors to base-frame TCP jogs.
+    Map camera-frame errors → base-frame TCP jogs via CamTcpExtrinsic.
 
-    Extrinsics (approx, env-tunable):
-      cam X → base Y (sign AIRBOT_CAM_SX)
-      cam Y → base Z (sign AIRBOT_CAM_SY)  [image down → tool down]
-      cam Z → base X (sign AIRBOT_CAM_SZ)  [forward]
+    Default ``AIRBOT_CAM_MODE=tcp`` (preset gemini_wrist_v1):
+      d_cam → R_tcp_cam → d_tcp → R_base_tcp(quat) → d_base
+    so "object in front of camera" advances along the gripper approach axis.
+
+    Sequence contract:
+      step()        → APPROACH_TO_25CM (Z gate + FOV XY); ready when |Z−z_target|≤tol
+      step_image()  → CENTER_IN_IMAGE (2D only); ready when rather centered
     """
 
     def __init__(self, arm: AirbotArm) -> None:
         self.arm = arm
-        self.z_target = _env_float("AIRBOT_GRASP_Z_M", 0.20)
+        self.z_target = _env_float("AIRBOT_GRASP_Z_M", 0.25)
         self.z_tol = _env_float("AIRBOT_GRASP_Z_TOL_M", 0.025)
         self.xy_tol = _env_float("AIRBOT_GRASP_XY_TOL_M", 0.025)
         self.gain_xy = _env_float("AIRBOT_SERVO_GAIN_XY", 0.45)
         self.gain_z = _env_float("AIRBOT_SERVO_GAIN_Z", 0.35)
         self.max_step = _env_float("AIRBOT_SERVO_MAX_STEP_M", 0.010)
-        self.sx = _env_float("AIRBOT_CAM_SX", 1.0)   # cam X → base Δ
-        self.sy = _env_float("AIRBOT_CAM_SY", -1.0)
-        self.sz = _env_float("AIRBOT_CAM_SZ", 1.0)
-        # Axis mapping indices into (dx,dy,dz) base: 0=X,1=Y,2=Z
-        # Default: cam(X,Y,Z) → base(Y, Z, X)
-        self.map_x = int(_env_float("AIRBOT_CAM_MAP_X", 1))
-        self.map_y = int(_env_float("AIRBOT_CAM_MAP_Y", 2))
-        self.map_z = int(_env_float("AIRBOT_CAM_MAP_Z", 0))
+        self.ext = CamTcpExtrinsic.from_env()
+        # Back-compat aliases used by older call sites / logs.
+        self.sx = self.ext.sx
+        self.sy = self.ext.sy
+        self.sz = self.ext.sz
+        self.map_x = self.ext.map_x
+        self.map_y = self.ext.map_y
+        self.map_z = self.ext.map_z
         self._ready_hits = 0
+        self._center_hits = 0
         self.ready_confirm_n = max(1, int(_env_float("AIRBOT_GRASP_CONFIRM_N", 4)))
-        # Follow-only: center in image / keep XYZ but never fire grasp.
+        self.center_confirm_n = max(
+            1, int(_env_float("AIRBOT_CENTER_CONFIRM_N", 3))
+        )
+        # “Plutôt centré”: ~7% of half-image OR ~36 px (tune via env).
+        self.center_frac_tol = _env_float("AIRBOT_CENTER_FRAC_TOL", 0.07)
+        self.center_px_tol = _env_float("AIRBOT_CENTER_PX_TOL", 36.0)
+        # FOV gate during approach: above this → XY only (no Z advance/retreat).
+        self.approach_gate_frac = _env_float("AIRBOT_APPROACH_GATE_FRAC", 0.18)
+        # Soft band: between soft and hard gate → damp Z strongly.
+        self.approach_soft_frac = _env_float("AIRBOT_APPROACH_SOFT_FRAC", 0.10)
+        self.approach_z_damp = _env_float("AIRBOT_APPROACH_Z_DAMP", 0.25)
         self.follow_only = os.environ.get("AIRBOT_FOLLOW_ONLY", "0").strip().lower() in (
             "1",
             "true",
             "yes",
             "on",
         )
+        # One-shot lateral anti-windup: if |err_u| grows after a cam-X jog, flip
+        # the image-u → cam-X sign once and log (does not touch R_tcp_cam).
+        self.anti_windup = os.environ.get(
+            "AIRBOT_SERVO_ANTI_WINDUP", "1"
+        ).strip().lower() in ("1", "true", "yes", "on")
+        self._last_d_cam: list[float] = [0.0, 0.0, 0.0]
+        self._servo_u_sign = 1.0
+        self._prev_err_u: Optional[float] = None
+        self._anti_u_latched = False
 
     def reset(self) -> None:
         self._ready_hits = 0
+        self._center_hits = 0
+        self._last_d_cam = [0.0, 0.0, 0.0]
+        self._servo_u_sign = 1.0
+        self._prev_err_u = None
+        self._anti_u_latched = False
+
+    def reset_center(self) -> None:
+        self._center_hits = 0
+        self._prev_err_u = None
+
+    def last_d_cam(self) -> list[float]:
+        return list(self._last_d_cam)
 
     def _clamp_step(self, v: float) -> float:
         return max(-self.max_step, min(self.max_step, v))
+
+    def _maybe_anti_windup_u(self, err_u: float) -> str:
+        """If |err_u| grew after a lateral jog → flip u→camX once. Returns log tag."""
+        tag = ""
+        if (
+            self.anti_windup
+            and not self._anti_u_latched
+            and self._prev_err_u is not None
+            and abs(self._last_d_cam[0]) > 1e-4
+            and abs(err_u) > abs(self._prev_err_u) + 0.04
+            and err_u * self._prev_err_u > 0.0
+        ):
+            self._servo_u_sign *= -1.0
+            self._anti_u_latched = True
+            tag = (
+                f" ANTI_WINDUP_U flip→{self._servo_u_sign:+.0f} "
+                f"|err| {abs(self._prev_err_u):.2f}→{abs(err_u):.2f}"
+            )
+            print(
+                f"[EyeInHandServo]{tag} (latched; check AIRBOT_CAM_SX)",
+                flush=True,
+            )
+        self._prev_err_u = float(err_u)
+        return tag
+
+    def _tcp_orientation(self):
+        try:
+            _pos, ori = self.arm.get_pose()
+            return ori
+        except Exception:
+            return None
+
+    def _jog_cam(self, d_cam: list[float], blocking: bool = False) -> list[float]:
+        self._last_d_cam = [float(d_cam[0]), float(d_cam[1]), float(d_cam[2])]
+        d_base = self.ext.cam_to_base(d_cam, self._tcp_orientation())
+        # Clamp magnitude in base after transform.
+        mag = math.sqrt(sum(c * c for c in d_base))
+        if mag > self.max_step > 0:
+            s = self.max_step / mag
+            d_base = [c * s for c in d_base]
+        self.arm.jog_tcp(d_base, blocking=blocking)
+        return d_base
+
+    def hold(self, message: str = "HOLD — cible perdue, pas de jog") -> ServoStatus:
+        """No motion — used when YOLO loses the bottle."""
+        self._last_d_cam = [0.0, 0.0, 0.0]
+        return ServoStatus(
+            ready=False,
+            approaching=True,
+            err_xy_m=0.0,
+            err_z_m=0.0,
+            message=message,
+            z_gated=True,
+            last_d_cam=[0.0, 0.0, 0.0],
+        )
+
+    def reverse_last_z(self, scale: float = 0.8) -> ServoStatus:
+        """Undo a fraction of the last cam-Z jog (search / recover FOV)."""
+        dz = float(self._last_d_cam[2]) if self._last_d_cam else 0.0
+        if abs(dz) < 1e-4:
+            return self.hold("HOLD — rien à inverser")
+        try:
+            d_base = self._jog_cam([0.0, 0.0, -dz * scale], blocking=False)
+            msg = (
+                f"RECULE FOV Δbase=({d_base[0]*1000:.0f},{d_base[1]*1000:.0f},"
+                f"{d_base[2]*1000:.0f})mm (undo Z×{scale:.1f})"
+            )
+        except Exception as exc:
+            return ServoStatus(
+                ready=False,
+                approaching=True,
+                err_xy_m=0.0,
+                err_z_m=0.0,
+                message=f"reverse_z error: {exc}",
+                z_gated=True,
+            )
+        # Clear so we don't reverse repeatedly.
+        self._last_d_cam = [0.0, 0.0, 0.0]
+        return ServoStatus(
+            ready=False,
+            approaching=True,
+            err_xy_m=0.0,
+            err_z_m=0.0,
+            message=msg,
+            z_gated=True,
+            last_d_cam=[0.0, 0.0, 0.0],
+        )
+
+    @staticmethod
+    def _image_err(
+        u: float, v: float, iw: float, ih: float
+    ) -> Tuple[float, float, float, float]:
+        cx = max(1.0, float(iw) * 0.5)
+        cy = max(1.0, float(ih) * 0.5)
+        err_u = (float(u) - cx) / cx  # +right (normalized half-width)
+        err_v = (float(v) - cy) / cy  # +down
+        err_u_px = float(u) - cx
+        err_v_px = float(v) - cy
+        return err_u, err_v, err_u_px, err_v_px
 
     def step_image(
         self,
@@ -84,44 +230,91 @@ class EyeInHandServo:
         v: float,
         iw: float,
         ih: float,
+        report_ready: bool = False,
     ) -> ServoStatus:
         """
-        2D visual follow (no depth): center cup bbox (u,v) in the image.
+        2D visual servo: center cup bbox (u,v) in the image (no Z approach).
 
-        Uses normalized pixel error → camera-frame jog → same base-axis map as 3D.
-        Never reports ready (follow-only; no grasp trigger).
+        When ``report_ready`` is True (CENTER_IN_IMAGE phase), returns ready
+        once the bottle is rather centered for ``center_confirm_n`` hits.
+        Follow-only / approach fallback keeps ready=False.
         """
         gain = _env_float("AIRBOT_FOLLOW_GAIN", 0.55)
-        dead = _env_float("AIRBOT_FOLLOW_DEADZONE", 0.06)
-        max_step = _env_float("AIRBOT_FOLLOW_MAX_STEP_M", self.max_step)
-        cx = max(1.0, float(iw) * 0.5)
-        cy = max(1.0, float(ih) * 0.5)
-        err_u = (float(u) - cx) / cx  # +right
-        err_v = (float(v) - cy) / cy  # +down
+        # Slightly tighter deadzone while centering for grasp.
+        dead = _env_float(
+            "AIRBOT_CENTER_DEADZONE" if report_ready else "AIRBOT_FOLLOW_DEADZONE",
+            self.center_frac_tol if report_ready else 0.06,
+        )
+        max_step = _env_float(
+            "AIRBOT_CENTER_MAX_STEP_M" if report_ready else "AIRBOT_FOLLOW_MAX_STEP_M",
+            min(self.max_step, 0.006) if report_ready else self.max_step,
+        )
+        err_u, err_v, err_u_px, err_v_px = self._image_err(u, v, iw, ih)
+        anti_tag = self._maybe_anti_windup_u(err_u)
         err_xy = math.hypot(err_u, err_v)
-        if err_xy <= dead:
+        err_px = math.hypot(err_u_px, err_v_px)
+
+        centered = (
+            abs(err_u) <= self.center_frac_tol
+            and abs(err_v) <= self.center_frac_tol
+        ) or err_px <= self.center_px_tol
+
+        if report_ready and not self.follow_only:
+            if centered:
+                self._center_hits += 1
+            else:
+                self._center_hits = 0
+            if self._center_hits >= self.center_confirm_n:
+                return ServoStatus(
+                    ready=True,
+                    approaching=False,
+                    err_xy_m=err_xy,
+                    err_z_m=0.0,
+                    message=(
+                        f"CENTER_READY err_uv=({err_u:+.3f},{err_v:+.3f}) "
+                        f"px={err_px:.0f} hits={self._center_hits}"
+                    ),
+                    err_u=err_u,
+                    err_v=err_v,
+                )
+
+        if err_xy <= dead or centered:
+            msg = (
+                f"CENTER_HOLD err_uv=({err_u:+.3f},{err_v:+.3f}) px={err_px:.0f}"
+                if report_ready
+                else f"FOLLOW_2D centered err={err_xy:.3f}"
+            )
+            self._last_d_cam = [0.0, 0.0, 0.0]
             return ServoStatus(
                 ready=False,
                 approaching=True,
                 err_xy_m=err_xy,
                 err_z_m=0.0,
-                message=f"FOLLOW_2D centered err={err_xy:.3f}",
+                message=msg,
+                err_u=err_u,
+                err_v=err_v,
+                last_d_cam=[0.0, 0.0, 0.0],
             )
 
-        cam_dx = max(-max_step, min(max_step, gain * err_u * max_step))
+        # err_u>0 (bottle right) → +cam_dx before SX; SX=-1 corrects mount.
+        cam_dx = max(
+            -max_step,
+            min(max_step, gain * self._servo_u_sign * err_u * max_step),
+        )
         cam_dy = max(-max_step, min(max_step, gain * err_v * max_step))
-        cam_dx *= self.sx
-        cam_dy *= self.sy
-
-        d_base = [0.0, 0.0, 0.0]
-        d_base[self.map_x] += cam_dx
-        d_base[self.map_y] += cam_dy
-
         try:
-            self.arm.jog_tcp(d_base, blocking=False)
+            old = self.max_step
+            self.max_step = max_step
+            # Pure 2D: no cam-Z (no big approach during centering).
+            d_base = self._jog_cam([cam_dx, cam_dy, 0.0], blocking=False)
+            self.max_step = old
+            tag = "CENTER_2D" if report_ready else "FOLLOW_2D"
             msg = (
-                f"FOLLOW_2D Δ=({d_base[0]*1000:.0f},{d_base[1]*1000:.0f},"
-                f"{d_base[2]*1000:.0f})mm err_uv=({err_u:+.2f},{err_v:+.2f})"
+                f"{tag} Δbase=({d_base[0]*1000:.0f},{d_base[1]*1000:.0f},"
+                f"{d_base[2]*1000:.0f})mm err_uv=({err_u:+.2f},{err_v:+.2f}) "
+                f"px={err_px:.0f} SX={self.ext.sx:+.0f} "
+                f"u_sign={self._servo_u_sign:+.0f} [{self.ext.mode}]"
+                f"{anti_tag}"
             )
         except Exception as exc:
             return ServoStatus(
@@ -129,7 +322,9 @@ class EyeInHandServo:
                 approaching=True,
                 err_xy_m=err_xy,
                 err_z_m=0.0,
-                message=f"follow_2d error: {exc}",
+                message=f"center_2d error: {exc}",
+                err_u=err_u,
+                err_v=err_v,
             )
         return ServoStatus(
             ready=False,
@@ -137,24 +332,70 @@ class EyeInHandServo:
             err_xy_m=err_xy,
             err_z_m=0.0,
             message=msg,
+            err_u=err_u,
+            err_v=err_v,
+            last_d_cam=list(self._last_d_cam),
         )
 
-    def step(self, target: ServoTarget) -> ServoStatus:
-        """One servo iteration from latest camera XYZ. Returns readiness."""
+    def step(
+        self,
+        target: ServoTarget,
+        u: Optional[float] = None,
+        v: Optional[float] = None,
+        iw: Optional[float] = None,
+        ih: Optional[float] = None,
+    ) -> ServoStatus:
+        """
+        APPROACH_TO_25CM: bring Z → z_target (default 0.25 m) while keeping
+        the bottle in the camera FOV (ideally near image center).
+
+        When image (u,v,iw,ih) is provided:
+          - |err_u| or |err_v| ≥ approach_gate_frac → XY centering only (no Z)
+          - soft ≤ |err| < gate → strongly damped Z + XY
+          - well centered → normal Z + gentle XY
+
+        ``ready`` means distance gate passed (enter CENTER_IN_IMAGE next).
+        Ready still requires the image to not be hard-gated off-center when UV
+        is available (avoids claiming 25 cm while the bottle is leaving the frame).
+        """
         err_x = float(target.x_m)
         err_y = float(target.y_m)
         err_z = float(target.z_m) - self.z_target
         err_xy = math.hypot(err_x, err_y)
 
-        ready_now = (
-            abs(err_z) <= self.z_tol
-            and err_xy <= self.xy_tol
-            and target.z_m > 0.05
+        err_u = 0.0
+        err_v = 0.0
+        have_uv = (
+            u is not None
+            and v is not None
+            and iw is not None
+            and ih is not None
+            and float(iw) > 1.0
+            and float(ih) > 1.0
         )
-        if ready_now:
+        anti_tag = ""
+        if have_uv:
+            err_u, err_v, _, _ = self._image_err(
+                float(u), float(v), float(iw), float(ih)
+            )
+            anti_tag = self._maybe_anti_windup_u(err_u)
+
+        max_uv = max(abs(err_u), abs(err_v)) if have_uv else 0.0
+        hard_gate = have_uv and max_uv >= self.approach_gate_frac
+        soft_gate = (
+            have_uv
+            and (not hard_gate)
+            and max_uv >= self.approach_soft_frac
+        )
+
+        # Distance gate — centering is a separate 2D phase, but refuse ready
+        # while hard-gated off-center so we keep correcting before handoff.
+        z_ready = abs(err_z) <= self.z_tol and target.z_m > 0.05
+        if z_ready and not hard_gate:
             self._ready_hits += 1
         else:
             self._ready_hits = 0
+
         if self._ready_hits >= self.ready_confirm_n and not self.follow_only:
             return ServoStatus(
                 ready=True,
@@ -162,12 +403,13 @@ class EyeInHandServo:
                 err_xy_m=err_xy,
                 err_z_m=err_z,
                 message=(
-                    f"GRASP_READY Z={target.z_m*100:.0f}cm "
-                    f"xy={err_xy*100:.1f}cm"
+                    f"APPROACH_READY Z={target.z_m*100:.0f}cm "
+                    f"(cible {self.z_target*100:.0f}cm) → CENTRAGE"
                 ),
+                err_u=err_u,
+                err_v=err_v,
             )
-        if self.follow_only and ready_now:
-            # Hold position while centered; keep tracking without grasp.
+        if self.follow_only and z_ready and not hard_gate:
             return ServoStatus(
                 ready=False,
                 approaching=True,
@@ -175,26 +417,85 @@ class EyeInHandServo:
                 err_z_m=err_z,
                 message=(
                     f"FOLLOW_HOLD Z={target.z_m*100:.0f}cm "
-                    f"xy={err_xy*100:.1f}cm"
+                    f"xy={err_xy*100:.1f}cm uv=({err_u:+.2f},{err_v:+.2f})"
                 ),
+                err_u=err_u,
+                err_v=err_v,
             )
 
-        # P control in camera frame → mapped base jog.
-        cam_dx = self._clamp_step(self.gain_xy * err_x * self.sx)
-        cam_dy = self._clamp_step(self.gain_xy * err_y * self.sy)
-        cam_dz = self._clamp_step(self.gain_z * err_z * self.sz)
+        # --- Coupled XY (prefer image) + gated Z ---
+        img_gain = _env_float("AIRBOT_FOLLOW_GAIN", 0.55)
+        if have_uv:
+            # Image-space P: keep bbox near center (FOV lock).
+            # Lateral sign: _servo_u_sign × AIRBOT_CAM_SX (default SX=-1).
+            cam_dx = self._clamp_step(
+                img_gain * self._servo_u_sign * err_u * self.max_step
+            )
+            cam_dy = self._clamp_step(img_gain * err_v * self.max_step)
+            # If metric XY agrees and is large, blend a touch of depth XY.
+            # Metric X uses same SX via cam_to_base; blend keeps u_sign on image term.
+            if err_xy > self.xy_tol:
+                cam_dx = self._clamp_step(
+                    0.7 * cam_dx
+                    + 0.3 * self._servo_u_sign * self.gain_xy * err_x
+                )
+                cam_dy = self._clamp_step(
+                    0.7 * cam_dy + 0.3 * self.gain_xy * err_y
+                )
+        else:
+            cam_dx = self._clamp_step(self.gain_xy * err_x)
+            cam_dy = self._clamp_step(self.gain_xy * err_y)
 
-        d_base = [0.0, 0.0, 0.0]
-        d_base[self.map_x] += cam_dx
-        d_base[self.map_y] += cam_dy
-        d_base[self.map_z] += cam_dz
+        cam_dz = self._clamp_step(self.gain_z * err_z)
+        # Near standoff: damp Z so we don't overshoot into the bottle.
+        if abs(err_z) <= self.z_tol * 2.0:
+            cam_dz *= 0.4
+
+        z_gated = False
+        if hard_gate:
+            # Priority: re-center — never advance/retreat while leaving FOV.
+            cam_dz = 0.0
+            z_gated = True
+            # Slightly larger XY authority when hard-gated.
+            cam_dx = self._clamp_step(cam_dx * 1.25)
+            cam_dy = self._clamp_step(cam_dy * 1.25)
+        elif soft_gate:
+            cam_dz *= self.approach_z_damp
+            z_gated = True
+
+        # Deadzone: if already well centered in image and Z nearly OK, hold.
+        if have_uv and max_uv <= self.center_frac_tol and abs(cam_dz) < 1e-4:
+            self._last_d_cam = [0.0, 0.0, 0.0]
+            return ServoStatus(
+                ready=False,
+                approaching=True,
+                err_xy_m=err_xy,
+                err_z_m=err_z,
+                message=(
+                    f"APPROCHE HOLD uv=({err_u:+.2f},{err_v:+.2f}) "
+                    f"Z={target.z_m*100:.0f}cm"
+                ),
+                err_u=err_u,
+                err_v=err_v,
+                z_gated=z_gated,
+                last_d_cam=[0.0, 0.0, 0.0],
+            )
 
         try:
-            self.arm.jog_tcp(d_base, blocking=False)
+            d_base = self._jog_cam([cam_dx, cam_dy, cam_dz], blocking=False)
+            if hard_gate:
+                tag = "CENTRE_SEUL"
+            elif soft_gate:
+                tag = "APPROCHE_doux"
+            else:
+                tag = "APPROCHE→25cm"
             msg = (
-                f"approach Δ=({d_base[0]*1000:.0f},{d_base[1]*1000:.0f},"
+                f"{tag} Δbase=({d_base[0]*1000:.0f},{d_base[1]*1000:.0f},"
                 f"{d_base[2]*1000:.0f})mm Z={target.z_m*100:.0f}cm "
-                f"xy_err={err_xy*100:.1f}cm"
+                f"uv=({err_u:+.2f},{err_v:+.2f}) "
+                f"xy_err={err_xy*100:.1f}cm SX={self.ext.sx:+.0f} "
+                f"u_sign={self._servo_u_sign:+.0f} [{self.ext.mode}]"
+                f"{anti_tag}"
             )
         except Exception as exc:
             return ServoStatus(
@@ -203,6 +504,9 @@ class EyeInHandServo:
                 err_xy_m=err_xy,
                 err_z_m=err_z,
                 message=f"servo error: {exc}",
+                err_u=err_u,
+                err_v=err_v,
+                z_gated=z_gated,
             )
         return ServoStatus(
             ready=False,
@@ -210,6 +514,10 @@ class EyeInHandServo:
             err_xy_m=err_xy,
             err_z_m=err_z,
             message=msg,
+            err_u=err_u,
+            err_v=err_v,
+            z_gated=z_gated,
+            last_d_cam=list(self._last_d_cam),
         )
 
 

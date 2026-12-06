@@ -25,6 +25,29 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return v.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def named_pose_speed_limits() -> Tuple[float, float, float]:
+    """
+    Slow caps for Accueil/Home/Observation (and other SAFE_POSES).
+
+    Returns (max_vel_rad_s, velocity_scaling, acceleration_scaling).
+    Defaults are clearly below manual-UI jog max_vel (~0.12) and SDK
+    JointMoveOptions defaults (vel=0.4, accel=0.3).
+    """
+    max_vel = max(0.01, min(0.30, _env_float("AIRBOT_HOME_MAX_VEL", 0.05)))
+    accel = max(0.01, min(1.0, _env_float("AIRBOT_HOME_ACCEL", 0.08)))
+    # Optional explicit vel scale; else derive a conservative fraction from max_vel.
+    vel_scale = _env_float("AIRBOT_HOME_VEL_SCALE", max(0.05, min(0.25, max_vel / 0.30)))
+    vel_scale = max(0.01, min(1.0, vel_scale))
+    return max_vel, vel_scale, accel
+
+
 @dataclass
 class ArmState:
     q: List[float] = field(default_factory=lambda: [0.0] * NUM_JOINTS)
@@ -62,6 +85,7 @@ class AirbotArm:
         self._client: Any = None
         self._sdk: Any = None
         self._armed = False
+        self._freedrive = False
         self._eef_csp = False
         self._state = ArmState(dry_run=self.dry_run)
         # Simulated pose when dry-run / offline.
@@ -74,6 +98,8 @@ class AirbotArm:
 
     def connect(self, timeout_s: float = 5.0) -> ArmState:
         if self.dry_run:
+            self._armed = False
+            self._freedrive = False
             self._state = ArmState(
                 q=list(self._sim_q),
                 tcp=list(self._sim_pos),
@@ -195,9 +221,10 @@ class AirbotArm:
     # ---- arming ------------------------------------------------------------
 
     def arm(self) -> None:
-        if self._armed:
+        if self._armed and not self._freedrive:
             return
         if self.dry_run or self._client is None:
+            self._freedrive = False
             self._armed = True
             self._state.armed = True
             self._state.message = "DRY_RUN armed"
@@ -220,6 +247,7 @@ class AirbotArm:
         if not ok:
             raise RuntimeError("acquire_control failed (another client holds the lease?)")
         # FSM often rejects SERVO unless we park in IDLE first.
+        # Also exits gravity-compensation (freedrive) via idle → servo.
         try:
             self._client.switch_controller(
                 self._sdk.Controller.idle, timeout_ms=5_000
@@ -247,6 +275,7 @@ class AirbotArm:
             self._client.set_arm_speed(spd)
         except Exception:
             pass
+        self._freedrive = False
         self._armed = True
         self._state.armed = True
         self._state.message = "armed servo_control"
@@ -254,6 +283,7 @@ class AirbotArm:
     def disarm(self) -> None:
         if self.dry_run or self._client is None:
             self._armed = False
+            self._freedrive = False
             self._eef_csp = False
             self._state.armed = False
             self._state.message = "DRY_RUN disarmed"
@@ -273,6 +303,7 @@ class AirbotArm:
         except Exception:
             pass
         self._armed = False
+        self._freedrive = False
         self._eef_csp = False
         self._state.armed = False
         self._state.message = "disarmed idle"
@@ -280,6 +311,7 @@ class AirbotArm:
     def estop(self) -> None:
         if self.dry_run or self._client is None:
             self._armed = False
+            self._freedrive = False
             self._state.armed = False
             self._state.message = "DRY_RUN ESTOP"
             return
@@ -288,11 +320,90 @@ class AirbotArm:
         except Exception:
             pass
         self._armed = False
+        self._freedrive = False
+        self._state.armed = False
         self._state.message = "ESTOP"
+
+    # ---- freedrive / gravity compensation (hand guide) ---------------------
+
+    def enable_freedrive(self) -> None:
+        """Enter SDK gravity compensation so the arm can be moved by hand."""
+        if self._freedrive:
+            return
+        if self.dry_run or self._client is None:
+            self._freedrive = True
+            self._armed = False
+            self._state.armed = False
+            self._state.message = "DRY_RUN FREEDRIVE ACTIF"
+            return
+        # EMERGENCY_STOPPED rejects mode switches — clear before acquire.
+        try:
+            self._client.set_arm_emergency_stop(False)
+            time.sleep(0.35)
+        except Exception:
+            pass
+        try:
+            self._client.clear_error()
+        except Exception:
+            pass
+        ok = bool(
+            self._client.acquire_control(
+                lease_ms=15_000, renew_period_s=5.0, preempt=True
+            )
+        )
+        if not ok:
+            raise RuntimeError(
+                "acquire_control failed for freedrive (another client holds the lease?)"
+            )
+        # Servo / planning → idle first; gravity FSM switch is more reliable from idle.
+        try:
+            self._client.switch_controller(
+                self._sdk.Controller.idle, timeout_ms=5_000
+            )
+            time.sleep(0.45)
+        except Exception:
+            pass
+        res = bool(self._client.enter_gravity_compensation_mode(timeout_ms=5_000))
+        if not res:
+            try:
+                st = self._client.get_service_state()
+                msg = repr(st)
+            except Exception:
+                msg = "unknown"
+            raise RuntimeError(
+                f"enter_gravity_compensation_mode failed — state={msg}"
+            )
+        self._freedrive = True
+        self._armed = False  # not in servo_control; jog/pose blocked
+        self._state.armed = False
+        self._state.message = "FREEDRIVE ACTIF"
+
+    def disable_freedrive(self, rearm: bool = False) -> None:
+        """Leave gravity compensation; optionally re-enter servo_control."""
+        if self.dry_run or self._client is None:
+            self._freedrive = False
+            self._state.message = "DRY_RUN freedrive off"
+            if rearm:
+                self.arm()
+            return
+        try:
+            self._client.switch_controller(
+                self._sdk.Controller.idle, timeout_ms=5_000
+            )
+        except Exception:
+            pass
+        self._freedrive = False
+        self._armed = False
+        self._state.armed = False
+        self._state.message = "freedrive off (idle)"
+        if rearm:
+            self.arm()
 
     # ---- motion ------------------------------------------------------------
 
     def _ensure_armed(self) -> None:
+        if self._freedrive:
+            raise RuntimeError("FREEDRIVE ACTIF — désactiver Guide main avant motion")
         if not self._armed:
             raise RuntimeError("arm not armed — call arm() first")
 
@@ -314,9 +425,90 @@ class AirbotArm:
         return bool(self._client.move_joint(q7, opts, timeout_ms=500 if not blocking else 30_000))
 
     def apply_named_pose(self, pose_id: str, blocking: bool = True) -> bool:
+        """Move to a SAFE_POSES entry with dedicated slow home speed/accel caps.
+
+        Uses planning PTP so ``AIRBOT_HOME_MAX_VEL`` / ``AIRBOT_HOME_ACCEL``
+        (velocity & acceleration scaling) actually apply, then returns to
+        servo_control so jog / grasp paths stay usable.
+        """
         if pose_id not in SAFE_POSES:
             raise ValueError(f"unknown pose {pose_id}")
-        return self.move_joints(SAFE_POSES[pose_id]["q"], blocking=blocking)
+        self._ensure_armed()
+        q = SAFE_POSES[pose_id]["q"]
+        max_vel, vel_scale, accel_scale = named_pose_speed_limits()
+        spd = [max_vel] * NUM_JOINTS
+        msg = (
+            f"named_pose[{pose_id}] max_vel={max_vel:.3f} rad/s "
+            f"vel_scale={vel_scale:.3f} accel_scale={accel_scale:.3f}"
+        )
+        print(f"[airbot] {msg}", flush=True)
+        self._state.message = msg
+
+        if self.dry_run or self._client is None:
+            return self.move_joints(q, blocking=blocking)
+
+        q7 = [float(x) for x in q[:NUM_JOINTS]]
+        lo, hi = self.limits.soft_lower(), self.limits.soft_upper()
+        for i in range(NUM_JOINTS):
+            q7[i] = min(max(q7[i], lo[i]), hi[i])
+
+        # Servo → idle → planning for slow PTP, then restore servo + jog speeds.
+        try:
+            self._client.switch_controller(
+                self._sdk.Controller.idle, timeout_ms=5_000
+            )
+            time.sleep(0.35)
+        except Exception:
+            pass
+        if not bool(
+            self._client.switch_controller(
+                self._sdk.Controller.planning_control, timeout_ms=8_000
+            )
+        ):
+            raise RuntimeError(
+                f"switch_controller(planning_control) failed for pose {pose_id}"
+            )
+        try:
+            try:
+                self._client.set_arm_speed(spd)
+            except Exception:
+                pass
+            opts = self._sdk.JointMoveOptions(
+                eff=self.limits.effective_max_torque(),
+                motion_type="ptp",
+                velocity_scaling_factor=float(vel_scale),
+                acceleration_scaling_factor=float(accel_scale),
+                allow_planning_time=5.0,
+                blocking=bool(blocking),
+            )
+            ok = bool(
+                self._client.move_joint(
+                    q7, opts, timeout_ms=2_000 if not blocking else 60_000
+                )
+            )
+        finally:
+            try:
+                self._client.switch_controller(
+                    self._sdk.Controller.idle, timeout_ms=5_000
+                )
+                time.sleep(0.30)
+            except Exception:
+                pass
+            sw = bool(
+                self._client.switch_controller(
+                    self._sdk.Controller.servo_control, timeout_ms=5_000
+                )
+            )
+            if not sw:
+                self._armed = False
+                raise RuntimeError(
+                    f"return to servo_control after pose {pose_id} failed"
+                )
+            try:
+                self._client.set_arm_speed(list(self.limits.max_vel))
+            except Exception:
+                pass
+        return ok
 
     def get_pose(self) -> Tuple[List[float], Tuple[float, float, float, float]]:
         st = self.read_state()
@@ -544,6 +736,7 @@ class AirbotArm:
         return {
             "connected": st.connected,
             "armed": st.armed,
+            "freedrive": bool(self._freedrive),
             "dry_run": st.dry_run,
             "host": self.host,
             "port": self.port,
