@@ -1,0 +1,30 @@
+[Unit]
+Description=Local robot status and control portal (Raspberry Pi)
+DefaultDependencies=yes
+After=local-fs.target
+Wants=vigi-ap.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/usr/local/vigiclient/local-ap
+Environment=VIGI_PLATFORM=pi
+Environment=VIGI_PORTAL_HOST=0.0.0.0
+Environment=VIGI_PORTAL_PORT=80
+Environment=VIGI_LOCAL_VIDEO_PORT=8050
+Environment=VIGI_WIFI_IFACE=wlan1
+Environment=VIGI_PI_CAMERA=/dev/video0
+Environment=VIGI_ROBOT_JSON=/boot/robot.json
+Environment=AP_SSID=Robot-X5
+Environment=AP_PASS=robotx5ap
+Environment=AP_ADDR=10.42.0.1
+EnvironmentFile=-/usr/local/vigiclient/local-ap/ap.env
+ExecStart=/usr/bin/python3 /usr/local/vigiclient/local-ap/vigi-portal.py
+Restart=always
+RestartSec=2
+TimeoutStopSec=8
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

@@ -39,7 +39,14 @@ struct StreamParams {
   int br = 100000;
   int port = 8043;
   bool stdin_mode = false;
+  bool mono = false;
+  char preset[32] = "veryfast";
 };
+
+static bool cam_kind_mono() {
+  const char *k = std::getenv("VIGI_CAM_KIND");
+  return k && (std::strcmp(k, "mono") == 0 || std::strcmp(k, "imx219") == 0);
+}
 
 static StreamParams parse_params(int argc, char **argv) {
   StreamParams p{};
@@ -58,6 +65,7 @@ static StreamParams parse_params(int argc, char **argv) {
   p.W = std::atoi(argv[base]);
   p.H = std::atoi(argv[base + 1]);
   p.fps = std::atoi(argv[base + 2]);
+<<<<<<< Updated upstream
   p.br = argc > base + 3 ? std::atoi(argv[base + 3]) : 100000;
 
   if (p.W <= 0)
@@ -78,6 +86,58 @@ static StreamParams parse_params(int argc, char **argv) {
     p.br = 70000;
   if (p.br > 100000)
     p.br = 100000;
+=======
+  p.br = argc > base + 3 ? std::atoi(argv[base + 3]) : 1500000;
+  p.rotate = argc > base + 4 ? std::atoi(argv[base + 4]) : 0;
+  if (const char *env = std::getenv("VIGI_ROTATE"))
+    p.rotate = std::atoi(env);
+  p.rotate = vigi_normalize_rotate(p.rotate);
+  p.mono = cam_kind_mono();
+
+  /* Detect profile can raise defaults for mono (IMX219). */
+  if (const char *e = std::getenv("VIGI_ENCODE_W")) {
+    int v = std::atoi(e);
+    if (v > 0)
+      p.W = v;
+  }
+  if (const char *e = std::getenv("VIGI_ENCODE_H")) {
+    int v = std::atoi(e);
+    if (v > 0)
+      p.H = v;
+  }
+  if (const char *e = std::getenv("VIGI_ENCODE_FPS")) {
+    int v = std::atoi(e);
+    if (v > 0)
+      p.fps = v;
+  }
+  if (const char *e = std::getenv("VIGI_ENCODE_BR")) {
+    int v = std::atoi(e);
+    if (v > 0)
+      p.br = v;
+  }
+  if (const char *e = std::getenv("VIGI_X264_PRESET")) {
+    std::snprintf(p.preset, sizeof(p.preset), "%s", e);
+  } else if (p.mono) {
+    std::snprintf(p.preset, sizeof(p.preset), "faster");
+  }
+
+  /* Stereo SC230AI: 720p VPS open is flaky — stay ≤640x480.
+   * Mono IMX219: allow 1280x720 for quality. */
+  const int max_w = p.mono ? 1280 : 640;
+  const int max_h = p.mono ? 720 : 480;
+  if (p.W <= 0 || p.W > max_w)
+    p.W = p.mono ? 1280 : 640;
+  if (p.H <= 0 || p.H > max_h)
+    p.H = p.mono ? 720 : 480;
+  p.W &= ~1;
+  p.H &= ~1;
+  if (p.fps <= 0 || p.fps > 30)
+    p.fps = p.mono ? 20 : 15;
+  if (p.br <= 0)
+    p.br = p.mono ? 2500000 : 1500000;
+  if (p.br > (p.mono ? 4000000 : 3000000))
+    p.br = p.mono ? 4000000 : 3000000;
+>>>>>>> Stashed changes
 
   p.port = std::getenv("VIGI_PORT") ? std::atoi(std::getenv("VIGI_PORT")) : 8043;
   return p;
@@ -174,10 +234,13 @@ struct X264Enc {
   int W = 0;
   int H = 0;
 
-  bool open(int width, int height, int fps, int bitrate_bps) {
+  bool open(int width, int height, int fps, int bitrate_bps,
+            const char *preset = "veryfast", bool hq = false) {
     W = width;
     H = height;
-    if (x264_param_default_preset(&param, "veryfast", "zerolatency") < 0)
+    if (!preset || !*preset)
+      preset = "veryfast";
+    if (x264_param_default_preset(&param, preset, "zerolatency") < 0)
       return false;
 
     param.i_csp = X264_CSP_NV12;
@@ -192,6 +255,7 @@ struct X264Enc {
     param.b_annexb = 1;
     param.i_bframe = 0;
     param.b_cabac = 0;
+<<<<<<< Updated upstream
     /* CRF + tight VBV: better looking frames than ABR at the same cap. */
     param.rc.i_rc_method = X264_RC_CRF;
     param.rc.f_rf_constant = 28;
@@ -200,13 +264,25 @@ struct X264Enc {
     param.rc.i_qp_min = 18;
     param.rc.i_qp_max = 40;
     param.i_threads = 1;
+=======
+    param.rc.i_rc_method = X264_RC_ABR;
+    param.rc.i_bitrate = std::max(bitrate_bps / 1000, 100);
+    param.rc.i_vbv_max_bitrate = param.rc.i_bitrate;
+    param.rc.i_vbv_buffer_size = std::max(param.rc.i_bitrate / 2, 50);
+    param.rc.i_qp_min = hq ? 12 : 10;
+    param.rc.i_qp_max = hq ? 36 : 40;
+    /* Mono 720p: 2 threads helps; stereo 480p stays single-thread. */
+    param.i_threads = hq ? 2 : 1;
+>>>>>>> Stashed changes
     param.b_sliced_threads = 0;
     param.i_sync_lookahead = 0;
     param.rc.i_lookahead = 0;
     param.b_vfr_input = 0;
     param.i_scenecut_threshold = 0;
-    param.analyse.i_me_method = X264_ME_HEX;
-    param.analyse.i_subpel_refine = 2;
+    param.analyse.i_me_method = hq ? X264_ME_UMH : X264_ME_HEX;
+    param.analyse.i_subpel_refine = hq ? 5 : 2;
+    if (hq)
+      param.analyse.b_transform_8x8 = 0; /* baseline */
 
     if (x264_param_apply_profile(&param, "baseline") < 0)
       return false;
@@ -267,16 +343,25 @@ int main(int argc, char **argv) {
   signal(SIGTERM, on_sig);
 
   std::fprintf(stderr,
+<<<<<<< Updated upstream
                "vigi-encode-x264: %s libx264 CB %dx%d@%d br=%d -> :%d\n",
                sp.stdin_mode ? "stdin NV12 +" : "SP cam +", sp.W, sp.H, sp.fps,
                sp.br, sp.port);
+=======
+               "vigi-encode-x264: %s libx264 CB %dx%d@%d br=%d rot=%d "
+               "kind=%s preset=%s -> :%d\n",
+               sp.stdin_mode ? "stdin NV12 +" : "SP cam +", sp.W, sp.H, sp.fps,
+               sp.br, sp.rotate, sp.mono ? "mono" : "stereo/auto", sp.preset,
+               sp.port);
+>>>>>>> Stashed changes
 
   X264Enc enc;
-  if (!enc.open(sp.W, sp.H, sp.fps, sp.br)) {
+  if (!enc.open(sp.W, sp.H, sp.fps, sp.br, sp.preset, sp.mono)) {
     std::fprintf(stderr, "libx264 open failed\n");
     return 1;
   }
-  std::fprintf(stderr, "libx264 ready (baseline / veryfast / zerolatency / crf)\n");
+  std::fprintf(stderr, "libx264 ready (baseline / %s / zerolatency)\n",
+               sp.preset);
 
   const size_t nv12_sz =
       static_cast<size_t>(sp.W) * static_cast<size_t>(sp.H) * 3 / 2;
@@ -288,6 +373,13 @@ int main(int argc, char **argv) {
   int cam_tick = 0;
   auto t_log = std::chrono::steady_clock::now();
   uint64_t n_log = 0;
+  /* Camera MIPI often runs at 30fps while CLI asks 15 — pace encodes or we
+   * flood Vigibot uplink with ~2x the intended AU rate (classic Pi v4l2
+   * respects framerate; SP cam does not). */
+  const auto frame_period =
+      std::chrono::microseconds(1000000 / std::max(sp.fps, 1));
+  auto next_encode_at = std::chrono::steady_clock::now();
+  uint64_t n_skip = 0;
 
   void *cam = nullptr;
   if (!sp.stdin_mode) {
@@ -343,8 +435,22 @@ int main(int argc, char **argv) {
         continue;
     }
 
+<<<<<<< Updated upstream
     int got = enc.encode_nv12(reinterpret_cast<uint8_t *>(frame.data()), pts++,
                               sock, need_key);
+=======
+    /* Drain surplus camera frames without encoding. */
+    if (!sp.stdin_mode && t0 < next_encode_at) {
+      ++n_skip;
+      continue;
+    }
+    next_encode_at = t0 + frame_period;
+
+    const uint8_t *src = reinterpret_cast<uint8_t *>(frame.data());
+    const uint8_t *oriented =
+        vigi_nv12_apply_rotate(src, rot_buf.data(), sp.W, sp.H, sp.rotate);
+    int got = enc.encode_nv12(oriented, pts++, sock, need_key);
+>>>>>>> Stashed changes
     if (got == -2) {
       need_key = true;
       continue;
@@ -365,10 +471,13 @@ int main(int argc, char **argv) {
     if (now - t_log >= std::chrono::seconds(2)) {
       double sec = std::chrono::duration<double>(now - t_log).count();
       double ms = std::chrono::duration<double, std::milli>(now - t0).count();
-      std::fprintf(stderr, "fps=%.1f encode_ms=%.1f frames=%llu\n",
-                   n_log / sec, ms, static_cast<unsigned long long>(n));
+      std::fprintf(stderr,
+                   "fps=%.1f encode_ms=%.1f frames=%llu skip=%llu target=%d\n",
+                   n_log / sec, ms, static_cast<unsigned long long>(n),
+                   static_cast<unsigned long long>(n_skip), sp.fps);
       t_log = now;
       n_log = 0;
+      n_skip = 0;
     }
   }
 

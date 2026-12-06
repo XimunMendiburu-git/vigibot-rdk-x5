@@ -18,6 +18,7 @@ const I2C = require("./rdk-i2c-bus");
 const PCA9685 = require("./rdk-pca9685");
 const GPS = require("gps");
 const INA219 = require("./rdk-ina219");
+const AIRBOT_VIGI = require("./rdk-airbot-vigi");
 
 const FRAME0 = "$".charCodeAt();
 const FRAME1S = "S".charCodeAt();
@@ -934,6 +935,13 @@ function writeOutputs() {
     break;
   }
  }
+
+ try {
+  if(AIRBOT_VIGI && AIRBOT_VIGI.ENABLED && AIRBOT_VIGI.onCommands)
+   // Delta of COMMANDS16 (Turret/Gripper) — see rdk-airbot-vigi.js
+   AIRBOT_VIGI.onCommands(floatCommands16, floatCommands1);
+ } catch(err) {
+ }
 }
 
 function setSleepModes() {
@@ -1301,6 +1309,8 @@ NET.createServer(function(socket) {
  let statsAt = Date.now();
  let cachedKernelQ = 0;
  let kernelQAt = 0;
+ let congestedSince = 0;
+ let lastSocketRecycleAt = 0;
 
  socket.setNoDelay(true);
 
@@ -1438,19 +1448,59 @@ NET.createServer(function(socket) {
  if(kq > kqMax)
   kqMax = kq;
 
- /* Never reconnect/destroy — only drop frames + purge userspace queues. */
- if(bytes > 24 * 1024 || q > 3 || kq > 96 * 1024)
+ /* Drop thresholds: on RDK the onboard Wi-Fi often sees 200–800ms RTT to
+  * vigibot.com. BDP at 1Mbps×0.6s ≈ 75KB, so the old 80KB kernel-Send-Q
+  * cut killed the whole stream while classic Pi (low RTT) was fine.
+  * Prefer kernel Send-Q + socket.io packet count; Node writableLength alone
+  * spikes during brief stalls and must not black out the stream forever. */
+ const purgeBytes = Number(process.env.VIGI_VIDEO_PURGE_BYTES) || (256 * 1024);
+ const purgeKq = Number(process.env.VIGI_VIDEO_PURGE_KQ) || (384 * 1024);
+ const dropBytes = Number(process.env.VIGI_VIDEO_DROP_BYTES) || (192 * 1024);
+ const dropKq = Number(process.env.VIGI_VIDEO_DROP_KQ) || (320 * 1024);
+ const dropIdrBytes = Number(process.env.VIGI_VIDEO_DROP_IDR_BYTES) || (384 * 1024);
+ const dropIdrKq = Number(process.env.VIGI_VIDEO_DROP_IDR_KQ) || (512 * 1024);
+ const recycleKq = Number(process.env.VIGI_VIDEO_RECYCLE_KQ) || (160 * 1024);
+ const recycleMs = Number(process.env.VIGI_VIDEO_RECYCLE_MS) || 8000;
+
+ if(kq > recycleKq || bytes > dropBytes) {
+  if(!congestedSince)
+   congestedSince = Date.now();
+  else if(Date.now() - congestedSince > recycleMs &&
+          Date.now() - lastSocketRecycleAt > 20000) {
+   /* Stuck uplink: socket.io purge cannot clear kernel Send-Q. Soft-recycle
+    * the transport so vigibot recovers instead of emit_fps=0 forever. */
+   lastSocketRecycleAt = Date.now();
+   congestedSince = 0;
+   purgeOutboundQueues(s);
+   try {
+    console.error("VIDEO_UPLINK_RECYCLE kq=" + kq + " bytes=" + bytes);
+    if(s.io && typeof s.io.reconnect === "function")
+     s.io.reconnect();
+    else if(typeof s.disconnect === "function") {
+     s.disconnect();
+     s.connect();
+    }
+   } catch(e) {}
+   auParts = [];
+   dropCount++;
+   flushStats();
+   return;
+  }
+ } else {
+  congestedSince = 0;
+ }
+
+ if(bytes > purgeBytes || q > 8 || kq > purgeKq)
   purgeOutboundQueues(s);
 
- /* Normal BDP on this lossy FR uplink sits ~50-70KB — only cut above that. */
- if(!isIdr && (bytes > 12 * 1024 || q > 1 || kq > 80 * 1024)) {
+ if(!isIdr && (bytes > dropBytes || q > 4 || kq > dropKq)) {
   dropCount++;
   auParts = [];
   flushStats();
   return;
  }
 
- if(isIdr && (bytes > 48 * 1024 || q > 3 || kq > 120 * 1024)) {
+ if(isIdr && (bytes > dropIdrBytes || q > 8 || kq > dropIdrKq)) {
   dropCount++;
   auParts = [];
   flushStats();
