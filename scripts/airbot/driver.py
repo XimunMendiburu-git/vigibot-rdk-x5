@@ -40,12 +40,15 @@ def named_pose_speed_limits() -> Tuple[float, float, float]:
     Defaults are clearly below manual-UI jog max_vel (~0.12) and SDK
     JointMoveOptions defaults (vel=0.4, accel=0.3).
     """
-    # Default was 0.05 rad/s (~crawl); align closer to jog caps without racing.
-    max_vel = max(0.01, min(0.30, _env_float("AIRBOT_HOME_MAX_VEL", 0.12)))
-    accel = max(0.01, min(1.0, _env_float("AIRBOT_HOME_ACCEL", 0.18)))
-    # Optional explicit vel scale; else derive a conservative fraction from max_vel.
-    vel_scale = _env_float("AIRBOT_HOME_VEL_SCALE", max(0.10, min(0.45, max_vel / 0.30)))
-    vel_scale = max(0.01, min(1.0, vel_scale))
+    # SDK rejects joint speeds below ~0.55 rad/s (logged: "no less than 0.5499").
+    # Cap raised so Accueil/home can actually apply faster PTP.
+    max_vel = max(0.55, min(1.50, _env_float("AIRBOT_HOME_MAX_VEL", 0.80)))
+    accel = max(0.05, min(1.0, _env_float("AIRBOT_HOME_ACCEL", 0.40)))
+    # Optional explicit vel scale; else derive from max_vel (Play-safe).
+    vel_scale = _env_float(
+        "AIRBOT_HOME_VEL_SCALE", max(0.35, min(0.75, max_vel / 1.20))
+    )
+    vel_scale = max(0.20, min(1.0, vel_scale))
     return max_vel, vel_scale, accel
 
 
@@ -287,14 +290,16 @@ class AirbotArm:
                 f"switch_controller(servo_control) failed — state={msg}"
             )
         try:
-            spd = list(self.limits.max_vel)
+            # Clamp to SDK floor (~0.55) — below that set_arm_speed errors and
+            # the arm keeps a stale/crawl speed (seen in cup grab logs).
+            spd = [max(0.55, float(v)) for v in self.limits.max_vel]
             self._client.set_arm_speed(spd)
-        except Exception:
-            pass
+            self._state.message = f"armed servo_control speed0={spd[0]:.2f}"
+        except Exception as exc:
+            self._state.message = f"armed servo_control (speed set failed: {exc})"
         self._freedrive = False
         self._armed = True
         self._state.armed = True
-        self._state.message = "armed servo_control"
 
     def disarm(self) -> None:
         if self.dry_run or self._client is None:
@@ -607,8 +612,8 @@ class AirbotArm:
         dxyz: Sequence[float],
         *,
         max_delta_m: float = 0.20,
-        velocity_scale: float = 0.12,
-        acceleration_scale: float = 0.10,
+        velocity_scale: float = 0.45,
+        acceleration_scale: float = 0.30,
         blocking: bool = True,
         return_to_servo: bool = False,
     ) -> bool:

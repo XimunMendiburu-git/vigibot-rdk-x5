@@ -523,7 +523,10 @@ OVERLAY_JS = r"""
       return s.cup_message || "Centrage image (2D) — puis prise";
     }
     if (s.cup_phase === "grasp") {
-      return s.cup_message || "PRISE — ouvrir → +29 cm → fermer → +5 cm → −29 cm";
+      return s.cup_message || "PRISE — ouvrir → avance → fermer → +5 cm";
+    }
+    if (s.cup_phase === "offer_face") {
+      return s.cup_message || "offre pose stockée";
     }
     if (s.cup_phase === "seeking") {
       return "Recherche gobelet… " + (s.cup_message || "");
@@ -553,7 +556,7 @@ OVERLAY_JS = r"""
     var cupLive = !!(s.alert || s.cup_phase === "yolo_seek" || s.cup_phase === "seeking" ||
       s.cup_phase === "stereo_ranging" || s.cup_phase === "starting_stereo" ||
       s.cup_phase === "found" || s.cup_phase === "approach" || s.cup_phase === "center" ||
-      s.cup_phase === "grasp");
+      s.cup_phase === "grasp" || s.cup_phase === "offer_face");
     setYoloStage(cupLive);
     setYoloPanel(false);
 
@@ -581,8 +584,13 @@ OVERLAY_JS = r"""
     } else if (s.cup_phase === "grasp") {
       el.className = "detected";
       logo.textContent = "PRISE";
-      sub.textContent = cup || (s.cup_message || "ouvrir → +39cm → fermer → +5cm → −39cm");
+      sub.textContent = cup || (s.cup_message || "ouvrir → avance → fermer → +5cm");
       meta.textContent = s.cup_message || "";
+    } else if (s.cup_phase === "offer_face") {
+      el.className = "detected";
+      logo.textContent = "OFFRE VISAGE";
+      sub.textContent = cup || (s.cup_message || "offre pose stockée");
+      meta.textContent = s.cup_message || "face+stéréo post-prise (pas de trigger bouche)";
     } else if (s.cup_phase === "found" || hasDist) {
       el.className = "detected";
       logo.textContent = hasDist
@@ -1024,6 +1032,36 @@ class MouthOpenAlert(Node):
         except Exception:
             return None
 
+    def _cup_status_snapshot(self) -> dict[str, Any]:
+        try:
+            with open(self.cup_status_path, encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _is_terminal_cup_reason(reason: str | None) -> bool:
+        """Idle after a finished cycle (grasp / timeout / Relancer / ESTOP)."""
+        if not reason:
+            return False
+        r = str(reason).lower()
+        prefixes = (
+            "grasp_done",
+            "grasp_fail",
+            "grasp_no_arm",
+            "seek_timeout",
+            "approach_timeout",
+            "center_timeout",
+            "cup_lost",
+            "airbot_estop",
+            "found_max",
+            "relancer",
+            "restart",
+            "ui_restart",
+        )
+        return any(r.startswith(p) or p in r for p in prefixes)
+
     def _held_wall(self, now: float) -> float:
         """Pure wall-clock seconds since open bout started."""
         if self._bout_t0 is None:
@@ -1045,6 +1083,8 @@ class MouthOpenAlert(Node):
         self.handed_off = True
         self._handoff_since = time.monotonic()
         self._saw_cup_busy = False
+        self._idle_since_handoff = None
+        self._last_handoff_idle_log = 0.0
         self._bout_t0 = None
         self._last_open_evidence_t = None
         self._write_flag(ratio, held)
@@ -1082,6 +1122,7 @@ class MouthOpenAlert(Node):
         self.handed_off = False
         self._handoff_since = None
         self._saw_cup_busy = False
+        self._idle_since_handoff = None
         self.alert_latched = False
         self.is_open = False
         self.open_since = None
@@ -1099,7 +1140,11 @@ class MouthOpenAlert(Node):
             return
         now = time.monotonic()
         since = self._handoff_since or now
-        phase = self._cup_phase()
+        cup = self._cup_status_snapshot()
+        phase = cup.get("phase")
+        phase = str(phase) if phase else None
+        kill = cup.get("flux_kill_reason")
+        kill_s = str(kill) if kill is not None else None
         cup_busy = phase in (
             "yolo_seek",
             "stereo_ranging",
@@ -1107,9 +1152,12 @@ class MouthOpenAlert(Node):
             "approach",
             "center",
             "grasp",
+            "offer_face",
         ) or self._cup_seek_active()
         if cup_busy:
             self._saw_cup_busy = True
+            # Mid-cycle status flicker must not clear kill latch for next idle.
+            self._idle_since_handoff = None
         # Keep publishing alert=True so cup stays armed until it actually starts.
         ratio = 0.0 if self.last_ratio is None else float(self.last_ratio)
         held = float(self._open_held_s)
@@ -1120,20 +1168,29 @@ class MouthOpenAlert(Node):
             held=held,
             open_=True,
         )
-        # Resume mouth only after cup actually started YOLO and came back idle.
-        # Require ≥1.5s busy so a flaky status blip cannot cancel the handoff.
-        if (
-            self._saw_cup_busy
-            and phase == "idle"
-            and not self._cup_seek_active()
-            and (now - since) >= 1.5
-        ):
-            self._end_handoff("cup_idle")
+        # CRITICAL: never end HANDOFF while cup is still seeking/approaching/grasping.
+        if cup_busy:
             return
-        # CRITICAL: never kill handoff while YOLO/stereo is still running.
-        # Previous bug: timeout_45s ended handoff mid-seek → overlay dropped alert.
-        if cup_busy or self._saw_cup_busy:
+        # Resume mouth only after a *terminal* cup cycle (grasp_done / timeout /
+        # Relancer / ESTOP). Ignore idle flickers without flux_kill_reason —
+        # those used to re-arm mouth while YOLO was still hunting the bottle.
+        if self._saw_cup_busy and phase == "idle" and not self._cup_seek_active():
+            if self._is_terminal_cup_reason(kill_s):
+                if getattr(self, "_idle_since_handoff", None) is None:
+                    self._idle_since_handoff = now
+                # Short debounce so a single status rewrite cannot race us.
+                if (now - self._idle_since_handoff) >= 0.8:
+                    self._end_handoff(f"cup_idle:{kill_s}")
+                return
+            # Idle without terminal reason: keep HANDOFF (cup still mid-cycle intent).
+            if (now - since) >= 2.0 and (now - getattr(self, "_last_handoff_idle_log", 0.0)) >= 3.0:
+                self._last_handoff_idle_log = now
+                self._log(
+                    f"HANDOFF keep — cup idle without terminal kill "
+                    f"(reason={kill_s or 'none'}); waiting grasp_done/timeout/Relancer"
+                )
             return
+        # Cup never entered yolo_seek — only then use the absolute handoff timeout.
         if (now - since) >= self.handoff_max_s:
             self._trace_flux(
                 "HANDOFF_TIMEOUT_NO_CUP",

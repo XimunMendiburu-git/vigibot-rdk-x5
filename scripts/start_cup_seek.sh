@@ -23,6 +23,15 @@ pkill -f 'ee_teleop_bridge.py' 2>/dev/null || true
 rm -f /tmp/mouth_approach_ptp.pid /tmp/ee_teleop.pid 2>/dev/null || true
 sleep 0.3
 
+# Sticky pause from a previous cup kill can leave Face BPU dead while idle
+# (no keypoints on :8000 during mouth-wait). Clear + resume before mouth phase.
+if [[ -f /tmp/face_bpu_pause.flag ]]; then
+  rm -f /tmp/face_bpu_pause.flag
+  if [[ -x "${HOME}/resume_face_bpu.sh" ]]; then
+    nohup bash "${HOME}/resume_face_bpu.sh" >/tmp/resume_face_on_cup_start.log 2>&1 &
+  fi
+fi
+
 set +u
 # shellcheck disable=SC1091
 source /opt/tros/humble/setup.bash
@@ -56,6 +65,10 @@ export CUP_LEFT_MAX_HZ="${CUP_LEFT_MAX_HZ:-4}"
 export CUP_MJPEG_MAX_FPS="${CUP_MJPEG_MAX_FPS:-4}"
 export CUP_MJPEG_PORT="${CUP_MJPEG_PORT:-8012}"
 export CUP_REQUIRE_MOUTH="${CUP_REQUIRE_MOUTH:-1}"
+# Seek/lost: do not regress to mouth on brief YOLO miss mid-cycle.
+export CUP_SEEK_TIMEOUT_S="${CUP_SEEK_TIMEOUT_S:-180}"
+export CUP_FOUND_HOLD_S="${CUP_FOUND_HOLD_S:-90}"
+export CUP_FOUND_MAX_S="${CUP_FOUND_MAX_S:-0}"
 # Fallbacks until Gemini CameraInfo arrives
 export CUP_STEREO_FX="${CUP_STEREO_FX:-450.0}"
 export CUP_STEREO_FY="${CUP_STEREO_FY:-450.0}"
@@ -81,41 +94,73 @@ export AIRBOT_HOST="${AIRBOT_HOST:-192.168.25.201}"
 export AIRBOT_PORT="${AIRBOT_PORT:-50071}"
 export AIRBOT_CLIENT_NAME="${AIRBOT_CLIENT_NAME:-rdk-x5-cup-grab-$$}"
 export AIRBOT_GRASP_Z_M="${AIRBOT_GRASP_Z_M:-0.25}"
-# Enter CENTER/PRISE within ±6 cm of target (ex: 19–31 cm) — no tiny dither.
-export AIRBOT_GRASP_Z_TOL_M="${AIRBOT_GRASP_Z_TOL_M:-0.06}"
-export AIRBOT_GRASP_CONFIRM_N="${AIRBOT_GRASP_CONFIRM_N:-2}"
-export AIRBOT_SERVO_MAX_STEP_M="${AIRBOT_SERVO_MAX_STEP_M:-0.008}"
-export AIRBOT_FOLLOW_MAX_STEP_M="${AIRBOT_FOLLOW_MAX_STEP_M:-0.008}"
-export AIRBOT_CART_MAX_STEP_M="${AIRBOT_CART_MAX_STEP_M:-0.010}"
+# Stereo range gate: CENTER/PRISE when Z≈25 cm (±8 cm). ±5 was too tight after
+# false CENTER entry; ±14 allowed early grab at ~40 cm.
+export AIRBOT_GRASP_Z_TOL_M="${AIRBOT_GRASP_Z_TOL_M:-0.08}"
+export AIRBOT_GRASP_XY_TOL_M="${AIRBOT_GRASP_XY_TOL_M:-0.04}"
+# Camera-frame |Y| (height) + image |err_v| gates before PRISE.
+# Live bottles sit ~6–8 cm below optical axis at Z≈25–30 cm; ±4/±6 blocked PRISE.
+export AIRBOT_GRASP_HEIGHT_TOL_M="${AIRBOT_GRASP_HEIGHT_TOL_M:-0.10}"
+export AIRBOT_GRASP_V_TOL="${AIRBOT_GRASP_V_TOL:-0.18}"
+# Single BPU core on X5 — avoid requesting [0,1].
+export CUP_BPU_CORES="${CUP_BPU_CORES:-0}"
+# Need 4 consecutive Z-good frames before leaving APPROACH (more settle from far).
+export AIRBOT_GRASP_CONFIRM_N="${AIRBOT_GRASP_CONFIRM_N:-4}"
+# Servo/jog step rates — modest +~15% over prior Play-safe caps.
+export AIRBOT_SERVO_MAX_STEP_M="${AIRBOT_SERVO_MAX_STEP_M:-0.016}"
+export AIRBOT_FOLLOW_MAX_STEP_M="${AIRBOT_FOLLOW_MAX_STEP_M:-0.016}"
+export AIRBOT_CART_MAX_STEP_M="${AIRBOT_CART_MAX_STEP_M:-0.018}"
 export AIRBOT_Z_MIN_M="${AIRBOT_Z_MIN_M:-0.10}"
-export AIRBOT_FOLLOW_GAIN="${AIRBOT_FOLLOW_GAIN:-0.45}"
-export AIRBOT_SERVO_GAIN_XY="${AIRBOT_SERVO_GAIN_XY:-0.40}"
-export AIRBOT_SERVO_GAIN_Z="${AIRBOT_SERVO_GAIN_Z:-0.30}"
+export AIRBOT_FOLLOW_GAIN="${AIRBOT_FOLLOW_GAIN:-0.55}"
+export AIRBOT_SERVO_GAIN_XY="${AIRBOT_SERVO_GAIN_XY:-0.55}"
+export AIRBOT_SERVO_GAIN_Z="${AIRBOT_SERVO_GAIN_Z:-0.40}"
+export AIRBOT_GRIPPER_SPEED_MMS="${AIRBOT_GRIPPER_SPEED_MMS:-65}"
 # Nominal push at exactly z_target; live push = base + (range − z_target).
-# Base 0.69 m = former 0.54 + 15 cm deeper ADVANCE (RETREAT mirrors).
-export AIRBOT_GRASP_PUSH_M="${AIRBOT_GRASP_PUSH_M:-0.69}"
+# Base 0.35 m. MAX 0.60 keeps ~0.25 m adaptive headroom.
+export AIRBOT_GRASP_PUSH_M="${AIRBOT_GRASP_PUSH_M:-0.35}"
 export AIRBOT_GRASP_LIFT_M="${AIRBOT_GRASP_LIFT_M:-0.05}"
-export AIRBOT_GRASP_RETREAT_M="${AIRBOT_GRASP_RETREAT_M:-0.69}"
+export AIRBOT_GRASP_RETREAT_M="${AIRBOT_GRASP_RETREAT_M:-0.35}"
 export AIRBOT_GRASP_PUSH_MIN_M="${AIRBOT_GRASP_PUSH_MIN_M:-0.08}"
-export AIRBOT_GRASP_PUSH_MAX_M="${AIRBOT_GRASP_PUSH_MAX_M:-0.90}"
+export AIRBOT_GRASP_PUSH_MAX_M="${AIRBOT_GRASP_PUSH_MAX_M:-0.60}"
+# After CLOSE: offer bottle to mouth-open STORED stereo pose (~10 cm in front), HOLD, light retreat.
+export AIRBOT_FACE_OFFER="${AIRBOT_FACE_OFFER:-1}"
+export AIRBOT_FACE_OFFER_DIST_M="${AIRBOT_FACE_OFFER_DIST_M:-0.10}"
+export AIRBOT_FACE_OFFER_TIMEOUT_S="${AIRBOT_FACE_OFFER_TIMEOUT_S:-10}"
+export AIRBOT_FACE_OFFER_MAX_TRAVEL_M="${AIRBOT_FACE_OFFER_MAX_TRAVEL_M:-0.50}"
+export AIRBOT_FACE_OFFER_HOLD_S="${AIRBOT_FACE_OFFER_HOLD_S:-2.5}"
+export AIRBOT_FACE_OFFER_TOL_M="${AIRBOT_FACE_OFFER_TOL_M:-0.03}"
+export AIRBOT_FACE_OFFER_RETREAT_M="${AIRBOT_FACE_OFFER_RETREAT_M:-0.08}"
+export AIRBOT_FACE_OFFER_STALE_S="${AIRBOT_FACE_OFFER_STALE_S:-120}"
+export MOUTH_FACE_POSE_PATH="${MOUTH_FACE_POSE_PATH:-/tmp/mouth_face_pose.json}"
 # Grasp wall-clock settles (pure sleeps between already-blocking motions).
-export AIRBOT_GRASP_SETTLE_S="${AIRBOT_GRASP_SETTLE_S:-0.25}"
-export AIRBOT_GRASP_STEP_PAUSE_S="${AIRBOT_GRASP_STEP_PAUSE_S:-0.02}"
+export AIRBOT_GRASP_SETTLE_S="${AIRBOT_GRASP_SETTLE_S:-0.12}"
+export AIRBOT_GRASP_STEP_PAUSE_S="${AIRBOT_GRASP_STEP_PAUSE_S:-0.005}"
+export AIRBOT_GRASP_CHUNK_M="${AIRBOT_GRASP_CHUNK_M:-0.032}"
 # Approach/center wall clock (independent of YOLO seek timeout).
-export AIRBOT_APPROACH_TIMEOUT_S="${AIRBOT_APPROACH_TIMEOUT_S:-45}"
-# Named-pose / Accueil home — was artificially crawl-slow at 0.05 rad/s.
-export AIRBOT_HOME_MAX_VEL="${AIRBOT_HOME_MAX_VEL:-0.12}"
-export AIRBOT_HOME_ACCEL="${AIRBOT_HOME_ACCEL:-0.18}"
-# Centering (“plutôt centré”): ~7% half-image OR ~36 px, 2 confirms (faster chain)
-export AIRBOT_CENTER_FRAC_TOL="${AIRBOT_CENTER_FRAC_TOL:-0.07}"
-export AIRBOT_CENTER_PX_TOL="${AIRBOT_CENTER_PX_TOL:-36}"
-export AIRBOT_CENTER_CONFIRM_N="${AIRBOT_CENTER_CONFIRM_N:-2}"
-export AIRBOT_CENTER_MAX_STEP_M="${AIRBOT_CENTER_MAX_STEP_M:-0.006}"
-# FOV-gated approach: keep bottle near image center while advancing in Z.
+# Far starts need longer than ~80–90 s to finish converging.
+export AIRBOT_APPROACH_TIMEOUT_S="${AIRBOT_APPROACH_TIMEOUT_S:-150}"
+export AIRBOT_CENTER_TIMEOUT_S="${AIRBOT_CENTER_TIMEOUT_S:-150}"
+# Named-pose / Accueil home — SDK rejects speeds < ~0.55 rad/s (see logs).
+export AIRBOT_HOME_MAX_VEL="${AIRBOT_HOME_MAX_VEL:-0.80}"
+export AIRBOT_HOME_ACCEL="${AIRBOT_HOME_ACCEL:-0.40}"
+export AIRBOT_HOME_VEL_SCALE="${AIRBOT_HOME_VEL_SCALE:-0.65}"
+# Centering: soft image tol; need N consecutive good frames before PRISE.
+export AIRBOT_CENTER_FRAC_TOL="${AIRBOT_CENTER_FRAC_TOL:-0.22}"
+export AIRBOT_CENTER_PX_TOL="${AIRBOT_CENTER_PX_TOL:-110}"
+export AIRBOT_CENTER_CONFIRM_N="${AIRBOT_CENTER_CONFIRM_N:-4}"
+export AIRBOT_CENTER_MAX_STEP_M="${AIRBOT_CENTER_MAX_STEP_M:-0.012}"
+# After ≥N s in CENTER, PRISE only if already decently centered + stereo gate OK.
+export AIRBOT_CENTER_GOOD_ENOUGH_S="${AIRBOT_CENTER_GOOD_ENOUGH_S:-8}"
+export AIRBOT_CENTER_GOOD_ENOUGH_MAX_FRAC="${AIRBOT_CENTER_GOOD_ENOUGH_MAX_FRAC:-0.28}"
+# FOV gate: still damps Z jogs off-center, but ready/grasp entry is log-only.
 # |err_u/v| ≥ gate → centering only (no Z). Soft band → strongly damped Z.
-export AIRBOT_APPROACH_GATE_FRAC="${AIRBOT_APPROACH_GATE_FRAC:-0.18}"
-export AIRBOT_APPROACH_SOFT_FRAC="${AIRBOT_APPROACH_SOFT_FRAC:-0.10}"
+export AIRBOT_APPROACH_GATE_FRAC="${AIRBOT_APPROACH_GATE_FRAC:-0.28}"
+export AIRBOT_APPROACH_SOFT_FRAC="${AIRBOT_APPROACH_SOFT_FRAC:-0.16}"
 export AIRBOT_APPROACH_Z_DAMP="${AIRBOT_APPROACH_Z_DAMP:-0.25}"
+# Far start (Z > target+0.20 m): smaller steps + extra APPROACH confirms.
+export AIRBOT_APPROACH_FAR_Z_EXTRA_M="${AIRBOT_APPROACH_FAR_Z_EXTRA_M:-0.20}"
+export AIRBOT_APPROACH_FAR_STEP_SCALE="${AIRBOT_APPROACH_FAR_STEP_SCALE:-0.75}"
+export AIRBOT_APPROACH_FAR_EXTRA_CONFIRM="${AIRBOT_APPROACH_FAR_EXTRA_CONFIRM:-2}"
 # Lost-target: hold immediately; reverse last Z after N miss frames; no blind jog.
 export AIRBOT_LOST_HOLD_FRAMES="${AIRBOT_LOST_HOLD_FRAMES:-3}"
 export AIRBOT_LOST_REVERSE_FRAMES="${AIRBOT_LOST_REVERSE_FRAMES:-6}"
@@ -136,4 +181,4 @@ export PYTHONPATH="${HOME}:${HOME}/vigibot-airbot/third_party:${PYTHONPATH:-}"
 : >"$LOG"
 nohup env PYTHONUNBUFFERED=1 python3 -u "$NODE" >>"$LOG" 2>&1 &
 echo $! >"$PIDFILE"
-echo "started cup_seek(grab) pid=$(cat "$PIDFILE") follow_only=$AIRBOT_FOLLOW_ONLY push=${AIRBOT_GRASP_PUSH_M}m lift=${AIRBOT_GRASP_LIFT_M}m log=$LOG"
+echo "started cup_seek(grab) pid=$(cat "$PIDFILE") follow_only=$AIRBOT_FOLLOW_ONLY push=${AIRBOT_GRASP_PUSH_M}m lift=${AIRBOT_GRASP_LIFT_M}m face_offer=${AIRBOT_FACE_OFFER_DIST_M}m log=$LOG"

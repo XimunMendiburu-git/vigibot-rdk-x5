@@ -1,0 +1,2 @@
+sed -i 's/\r$//' /tmp/_deploy_no_regress_grasp.sh
+bash /tmp/_deploy_no_regress_grasp.sh

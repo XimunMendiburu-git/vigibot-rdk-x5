@@ -198,11 +198,11 @@ echo $! >/tmp/face_landmarks_det.pid
 echo $! >/tmp/face_landmarks_launch.pid
 sleep 1
 
-echo "[face-gemini] websocket :8000 (image-only — overlay drawing off hot path)"
+echo "[face-gemini] websocket :8000 (smart=/hobot_face_landmarks_detection — keypoints overlay ON)"
 nohup ros2 launch websocket websocket.launch.py \
   websocket_image_topic:=/image \
   websocket_smart_topic:=/hobot_face_landmarks_detection \
-  websocket_only_show_image:=True \
+  websocket_only_show_image:=False \
   websocket_output_fps:=8 \
   >>"$FACE_LOG" 2>&1 &
 
